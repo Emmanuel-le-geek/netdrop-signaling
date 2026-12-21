@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: netdrop-signaling
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python signaling_server.py
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
