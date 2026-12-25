@@ -1,16 +1,18 @@
-"""NetDrop — Serveur de signalisation WebSocket léger (0 stockage de fichiers).
+"""NetDrop — Serveur de signalisation WebSocket P2P + API Licences & Abonnements.
 
-Rôle exclusif :
-- Enregistrer les PC connectés via leur ID unique et leur nom ;
-- Notifier le statut en ligne / hors ligne des PC appairés ;
-- Relayer les messages de négociation WebRTC (offer, answer, ICE candidates, cancel).
+Architecture unifiée HTTP + WebSocket sur le même port (compatible Render gratuit) :
+- Signalisation P2P 100 % sans stockage de fichiers sur WebSocket `/` (`register`,
+  `presence`, `scan_nearby`, `ping`/`pong`, relais `offer`/`answer`/`candidate`/`cancel`).
+- Health Check Render sur `/healthz` et `/health`.
+- API publique licences : `/api/license/config`, `/activate`, `/check`, `/deactivate`.
+- API Admin protégée (Bearer `ADMIN_API_KEY`) : `/api/admin/licenses*` + page web `/admin`.
+- Webhooks prêts à brancher : `/api/webhooks/singpay`, `/api/webhooks/lemonsqueezy`.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import http
 import json
 import logging
 import os
@@ -18,9 +20,11 @@ import signal
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from websockets.asyncio.server import Server, ServerConnection, serve
-from websockets.datastructures import Headers
-from websockets.http11 import Request, Response
+from aiohttp import WSMsgType, web
+
+from admin_ui import ADMIN_HTML
+from license_db import PostgresLicenseStore
+from license_service import LicenseService, register_license_routes
 
 logger = logging.getLogger("netdrop.signaling")
 
@@ -33,7 +37,7 @@ class ClientSession:
 
     peer_id: str
     name: str
-    websocket: ServerConnection
+    websocket: web.WebSocketResponse
     device_type: str = "pc"
     public_ip: str = ""
     version: str = ""
@@ -41,19 +45,54 @@ class ClientSession:
     watched_peers: set[str] = field(default_factory=set)
 
 
-class SignalingServer:
-    """Serveur WebSocket de signalisation P2P sans aucun stockage de fichiers."""
+@web.middleware
+async def _cors_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
+    if request.method == "OPTIONS" and request.path.startswith("/api/"):
+        resp = web.Response(status=204)
+    else:
+        resp = await handler(request)
+    if request.path.startswith("/api/"):
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Signature, X-SingPay-Signature, X-SingPay-Secret"
+    return resp
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 8765) -> None:
+
+class SignalingServer:
+    """Serveur unifié aiohttp (WebSocket signalisation P2P + API Licences/Admin)."""
+
+    def __init__(
+        self,
+        host: str = "0.0.0.0",
+        port: int = 8765,
+        license_store: Optional[Any] = None,
+        private_key_b64: Optional[str] = None,
+        admin_api_key: Optional[str] = None,
+        database_url: Optional[str] = None,
+        rate_limit_per_min: Optional[int] = None,
+    ) -> None:
         self.host = host
         self.port = port
         self._clients: dict[str, ClientSession] = {}
-        self._server: Optional[Server] = None
+        self._app: Optional[web.Application] = None
+        self._runner: Optional[web.AppRunner] = None
+        self._site: Optional[web.TCPSite] = None
         self._bound_port: Optional[int] = None
+        self._stop_event: Optional[asyncio.Event] = None
+
+        eff_db_url = database_url if database_url is not None else os.environ.get("DATABASE_URL", "").strip()
+        if license_store is None and eff_db_url:
+            license_store = PostgresLicenseStore(eff_db_url)
+        self.license_store = license_store
+        self.license_service = LicenseService(
+            store=self.license_store,
+            private_key_b64=private_key_b64,
+            admin_api_key=admin_api_key,
+            rate_limit_per_min=rate_limit_per_min,
+        )
 
     @property
     def bound_port(self) -> int:
-        """Retourne le port réellement écouté (utile lorsque port=0)."""
         if self._bound_port is not None:
             return self._bound_port
         return self.port
@@ -62,93 +101,96 @@ class SignalingServer:
     def connected_count(self) -> int:
         return len(self._clients)
 
+    def _build_app(self) -> web.Application:
+        app = web.Application(middlewares=[_cors_middleware], client_max_size=2**20)
+        app.router.add_get("/", self._handle_root)
+        app.router.add_get("/healthz", self._handle_health)
+        app.router.add_get("/health", self._handle_health)
+        register_license_routes(app, self.license_service, ADMIN_HTML)
+        return app
+
     async def start(self) -> None:
-        """Démarre l'écoute WebSocket."""
-        self._server = await serve(
-            self._handle_client,
-            self.host,
-            self.port,
-            process_request=self._process_request,
-            ping_interval=20,
-            ping_timeout=20,
-            max_size=2**20,
-        )
-        for sock in self._server.sockets:
-            addr = sock.getsockname()
-            if isinstance(addr, tuple) and len(addr) >= 2:
-                self._bound_port = int(addr[1])
-                break
-        logger.info("Serveur de signalisation NetDrop démarré sur %s:%s", self.host, self.bound_port)
+        """Initialise la DB (si configurée) et démarre l'écoute HTTP + WebSocket."""
+        if self.license_store is not None:
+            try:
+                await self.license_store.init_schema()
+            except Exception as exc:
+                logger.error("Initialisation schéma PostgreSQL échouée (la signalisation P2P reste active) : %s", exc)
+        else:
+            logger.warning("DATABASE_URL absent — API licences désactivée (503), signalisation P2P active.")
+
+        self._app = self._build_app()
+        self._runner = web.AppRunner(self._app, access_log=None)
+        await self._runner.setup()
+        self._site = web.TCPSite(self._runner, self.host, self.port)
+        await self._site.start()
+        if self._site._server is not None and self._site._server.sockets:
+            for sock in self._site._server.sockets:
+                addr = sock.getsockname()
+                if isinstance(addr, tuple) and len(addr) >= 2:
+                    self._bound_port = int(addr[1])
+                    break
+        logger.info("Serveur NetDrop (Signalisation + Licences) démarré sur %s:%s", self.host, self.bound_port)
 
     async def stop(self) -> None:
-        """Arrête proprement le serveur et ferme les connexions actives."""
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
+        """Arrête proprement le serveur et ferme les WebSockets actifs."""
+        for sess in list(self._clients.values()):
+            try:
+                await sess.websocket.close(code=1001, message=b"Server shutdown")
+            except Exception:
+                pass
         self._clients.clear()
-        logger.info("Serveur de signalisation NetDrop arrêté.")
+        if self._runner is not None:
+            await self._runner.cleanup()
+            self._runner = None
+        self._site = None
+        self._app = None
+        logger.info("Serveur NetDrop arrêté.")
 
     async def serve_forever(self) -> None:
-        """Démarre et attend indéfiniment jusqu'à annulation."""
         await self.start()
-        if self._server is not None:
-            await self._server.serve_forever()
+        self._stop_event = asyncio.Event()
+        await self._stop_event.wait()
 
-    async def _process_request(
-        self, connection: ServerConnection, request: Request
-    ) -> Optional[Response]:
-        """Point de terminaison HTTP /healthz, /health et racine / (hors WebSocket) pour Render."""
-        path = request.path.split("?", 1)[0].rstrip("/")
+    async def _handle_health(self, _request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "status": "ok",
+                "service": "netdrop-signaling",
+                "clients": len(self._clients),
+                "license_db": self.license_store is not None,
+            }
+        )
+
+    async def _handle_root(self, request: web.Request) -> web.StreamResponse:
         upgrade = request.headers.get("Upgrade", "").lower()
-
-        if path in ("/healthz", "/health") or (path == "" and upgrade != "websocket"):
-            payload = json.dumps(
-                {
-                    "status": "ok",
-                    "service": "netdrop-signaling",
-                    "clients": len(self._clients),
-                }
-            ).encode("utf-8")
-            headers = Headers(
-                [
-                    ("Content-Type", "application/json"),
-                    ("Content-Length", str(len(payload))),
-                ]
-            )
-            return Response(http.HTTPStatus.OK.value, "OK", headers, payload)
-        return None
+        if upgrade == "websocket":
+            return await self._handle_ws(request)
+        return await self._handle_health(request)
 
     @staticmethod
-    async def _safe_send(ws: ServerConnection, message: dict[str, Any]) -> bool:
-        """Envoie un message JSON sans faire planter le serveur si la socket est fermée."""
+    async def _safe_send(ws: web.WebSocketResponse, message: dict[str, Any]) -> bool:
         try:
-            await ws.send(json.dumps(message, ensure_ascii=False))
+            if ws.closed:
+                return False
+            await ws.send_str(json.dumps(message, ensure_ascii=False))
             return True
         except Exception:
             return False
 
     @staticmethod
-    def _extract_client_ip(websocket: ServerConnection) -> str:
-        """Extrait l'IP publique du client (supporte X-Forwarded-For derrière le proxy Render)."""
-        req = getattr(websocket, "request", None)
-        headers = getattr(req, "headers", None) if req is not None else None
-        if headers is not None:
-            xff = headers.get("X-Forwarded-For") or headers.get("x-forwarded-for")
-            if xff:
-                first = str(xff).split(",", 1)[0].strip()
-                if first:
-                    return first
-            real_ip = headers.get("X-Real-IP") or headers.get("x-real-ip")
-            if real_ip:
-                return str(real_ip).strip()
-        remote = getattr(websocket, "remote_address", None)
-        if isinstance(remote, tuple) and remote:
-            return str(remote[0]).strip()
-        return ""
+    def _extract_client_ip(request: web.Request) -> str:
+        xff = request.headers.get("X-Forwarded-For") or request.headers.get("x-forwarded-for")
+        if xff:
+            first = xff.split(",", 1)[0].strip()
+            if first:
+                return first
+        real_ip = request.headers.get("X-Real-IP") or request.headers.get("x-real-ip")
+        if real_ip:
+            return real_ip.strip()
+        return str(request.remote or "").strip()
 
     def _build_nearby_peers(self, session: ClientSession) -> list[dict[str, Any]]:
-        """Retourne les autres appareils connectés partageant la même IP publique."""
         if not session.public_ip:
             return []
         nearby: list[dict[str, Any]] = []
@@ -167,7 +209,6 @@ class SignalingServer:
         return nearby
 
     async def _notify_same_ip_peers(self, public_ip: str) -> None:
-        """Met à jour la liste 'à proximité' des clients partageant la même IP publique."""
         if not public_ip:
             return
         targets = [s for s in list(self._clients.values()) if s.public_ip == public_ip]
@@ -197,7 +238,6 @@ class SignalingServer:
         return statuses
 
     async def _notify_watchers(self, peer_id: str, name: str, online: bool, device_type: str = "pc") -> None:
-        """Notifie tous les clients qui surveillent `peer_id` de son changement de statut."""
         event = {
             "type": "presence",
             "peer_id": peer_id,
@@ -212,22 +252,27 @@ class SignalingServer:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _handle_client(self, websocket: ServerConnection) -> None:
+    async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=2**20)
+        await ws.prepare(request)
         session: Optional[ClientSession] = None
+        public_ip = self._extract_client_ip(request)
         try:
-            async for raw in websocket:
-                if not isinstance(raw, str):
+            async for msg in ws:
+                if msg.type == WSMsgType.BINARY:
                     await self._safe_send(
-                        websocket,
+                        ws,
                         {"type": "error", "code": "invalid_format", "message": "Messages JSON texte requis."},
                     )
                     continue
+                if msg.type != WSMsgType.TEXT:
+                    continue
 
                 try:
-                    data = json.loads(raw)
+                    data = json.loads(msg.data)
                 except json.JSONDecodeError:
                     await self._safe_send(
-                        websocket,
+                        ws,
                         {"type": "error", "code": "invalid_json", "message": "JSON invalide."},
                     )
                     continue
@@ -238,7 +283,7 @@ class SignalingServer:
                 msg_type = data.get("type")
 
                 if msg_type == "ping":
-                    await self._safe_send(websocket, {"type": "pong"})
+                    await self._safe_send(ws, {"type": "pong"})
                     continue
 
                 if msg_type == "register":
@@ -251,7 +296,6 @@ class SignalingServer:
                         http_port = int(data.get("http_port") or 0)
                     except (TypeError, ValueError):
                         http_port = 0
-                    public_ip = self._extract_client_ip(websocket)
                     raw_peers = data.get("peers") or []
                     watched = {
                         str(p).strip()
@@ -261,18 +305,16 @@ class SignalingServer:
 
                     if not peer_id:
                         await self._safe_send(
-                            websocket,
+                            ws,
                             {"type": "error", "code": "missing_peer_id", "message": "peer_id manquant."},
                         )
                         continue
 
-                    # Si une ancienne session existe pour le même ID, on la remplace proprement
-                    # sans émettre de faux événement hors-ligne.
                     old_session = self._clients.get(peer_id)
                     new_session = ClientSession(
                         peer_id=peer_id,
                         name=name or peer_id,
-                        websocket=websocket,
+                        websocket=ws,
                         device_type=device_type,
                         public_ip=public_ip,
                         version=version,
@@ -282,9 +324,9 @@ class SignalingServer:
                     self._clients[peer_id] = new_session
                     session = new_session
 
-                    if old_session is not None and old_session.websocket is not websocket:
+                    if old_session is not None and old_session.websocket is not ws:
                         try:
-                            await old_session.websocket.close(code=4001, reason="Replaced by new connection")
+                            await old_session.websocket.close(code=4001, message=b"Replaced by new connection")
                         except Exception:
                             pass
 
@@ -297,7 +339,7 @@ class SignalingServer:
                     )
 
                     await self._safe_send(
-                        websocket,
+                        ws,
                         {
                             "type": "registered",
                             "peer_id": peer_id,
@@ -306,7 +348,7 @@ class SignalingServer:
                         },
                     )
                     await self._safe_send(
-                        websocket,
+                        ws,
                         {
                             "type": "presence_snapshot",
                             "statuses": self._build_presence_snapshot(watched),
@@ -316,10 +358,9 @@ class SignalingServer:
                     await self._notify_same_ip_peers(session.public_ip)
                     continue
 
-                # Les commandes suivantes nécessitent d'être enregistré.
                 if session is None:
                     await self._safe_send(
-                        websocket,
+                        ws,
                         {"type": "error", "code": "not_registered", "message": "Envoyez register d'abord."},
                     )
                     continue
@@ -332,7 +373,7 @@ class SignalingServer:
                         if isinstance(p, str) and str(p).strip() and str(p).strip() != session.peer_id
                     }
                     await self._safe_send(
-                        websocket,
+                        ws,
                         {
                             "type": "presence_snapshot",
                             "statuses": self._build_presence_snapshot(session.watched_peers),
@@ -342,7 +383,7 @@ class SignalingServer:
 
                 if msg_type == "scan_nearby":
                     await self._safe_send(
-                        websocket,
+                        ws,
                         {"type": "nearby_peers", "peers": self._build_nearby_peers(session)},
                     )
                     continue
@@ -360,7 +401,7 @@ class SignalingServer:
                     transfer_id = str(data.get("transfer_id") or "")
                     if not target_id:
                         await self._safe_send(
-                            websocket,
+                            ws,
                             {
                                 "type": "error",
                                 "code": "missing_target",
@@ -373,7 +414,7 @@ class SignalingServer:
                     target = self._clients.get(target_id)
                     if target is None:
                         await self._safe_send(
-                            websocket,
+                            ws,
                             {
                                 "type": "error",
                                 "code": "peer_offline",
@@ -395,7 +436,7 @@ class SignalingServer:
                     sent = await self._safe_send(target.websocket, relay_msg)
                     if not sent:
                         await self._safe_send(
-                            websocket,
+                            ws,
                             {
                                 "type": "error",
                                 "code": "peer_offline",
@@ -405,25 +446,24 @@ class SignalingServer:
                             },
                         )
                     continue
-
         except Exception as exc:
             logger.debug("Connexion terminée avec exception (%s): %s", session.peer_id if session else "anon", exc)
         finally:
             if session is not None:
                 active = self._clients.get(session.peer_id)
-                # Ne supprimer que si cette socket est toujours la session active.
                 if active is session:
                     del self._clients[session.peer_id]
                     logger.info("Déconnecté: %s (%s)", session.peer_id, session.name)
                     await self._notify_watchers(session.peer_id, session.name, False, session.device_type)
                     await self._notify_same_ip_peers(session.public_ip)
+        return ws
 
 
 def parse_args() -> argparse.Namespace:
     default_host = os.environ.get("NETDROP_HOST") or "0.0.0.0"
     default_port = int(os.environ.get("PORT") or os.environ.get("NETDROP_PORT") or "8765")
     parser = argparse.ArgumentParser(
-        description="NetDrop — Serveur de signalisation WebSocket P2P (0 stockage)"
+        description="NetDrop — Serveur de signalisation WebSocket P2P & Licences"
     )
     parser.add_argument("--host", default=default_host, help=f"Adresse d'écoute (défaut: {default_host})")
     parser.add_argument("--port", type=int, default=default_port, help=f"Port d'écoute (défaut: {default_port})")

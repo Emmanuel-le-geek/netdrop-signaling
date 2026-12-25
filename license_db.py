@@ -1,0 +1,849 @@
+"""NetDrop — Couche de persistance PostgreSQL (Neon) pour licences & abonnements.
+
+- Crée automatiquement les tables (`licenses`, `license_devices`, `payment_events`)
+  au démarrage si elles n'existent pas encore.
+- Aucun stockage SQLite / JSON local en production.
+- Fournit également `InMemoryLicenseStore` exclusivement pour les tests unitaires
+  lorsqu'aucun serveur PostgreSQL local n'est disponible.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import logging
+import threading
+from typing import Any, Optional
+
+logger = logging.getLogger("netdrop.license.db")
+
+VALID_PLANS = frozenset({"trial", "monthly", "quarterly", "yearly", "lifetime"})
+VALID_PLATFORMS = frozenset({"windows", "macos", "android"})
+VALID_STATUSES = frozenset({"unused", "active", "revoked"})
+
+PLAN_DURATION_DAYS: dict[str, Optional[int]] = {
+    "trial": 7,
+    "monthly": 30,
+    "quarterly": 90,
+    "yearly": 365,
+    "lifetime": None,
+}
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS licenses (
+    id SERIAL PRIMARY KEY,
+    code_hash TEXT NOT NULL UNIQUE,
+    code_last4 VARCHAR(8) NOT NULL,
+    customer_label TEXT NOT NULL DEFAULT '',
+    plan VARCHAR(32) NOT NULL CHECK (plan IN ('trial', 'monthly', 'quarterly', 'yearly', 'lifetime')),
+    duration_days INTEGER,
+    max_devices INTEGER NOT NULL DEFAULT 2 CHECK (max_devices >= 1),
+    status VARCHAR(16) NOT NULL DEFAULT 'unused' CHECK (status IN ('unused', 'active', 'revoked')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    activated_at TIMESTAMPTZ,
+    expires_at TIMESTAMPTZ,
+    payment_ref TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS license_devices (
+    id SERIAL PRIMARY KEY,
+    license_id INTEGER NOT NULL REFERENCES licenses(id) ON DELETE CASCADE,
+    device_id TEXT NOT NULL,
+    device_name TEXT NOT NULL DEFAULT '',
+    platform VARCHAR(16) NOT NULL DEFAULT 'windows' CHECK (platform IN ('windows', 'macos', 'android')),
+    first_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (license_id, device_id)
+);
+
+CREATE TABLE IF NOT EXISTS payment_events (
+    id SERIAL PRIMARY KEY,
+    provider VARCHAR(32) NOT NULL,
+    external_ref TEXT NOT NULL UNIQUE,
+    amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    currency VARCHAR(16) NOT NULL DEFAULT 'XAF',
+    status VARCHAR(32) NOT NULL DEFAULT 'received',
+    license_id INTEGER REFERENCES licenses(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_licenses_status ON licenses(status);
+CREATE INDEX IF NOT EXISTS idx_licenses_last4 ON licenses(code_last4);
+CREATE INDEX IF NOT EXISTS idx_licenses_payment_ref ON licenses(payment_ref);
+CREATE INDEX IF NOT EXISTS idx_license_devices_license ON license_devices(license_id);
+CREATE INDEX IF NOT EXISTS idx_payment_events_provider ON payment_events(provider);
+"""
+
+
+def _utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _iso(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dt.datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=dt.timezone.utc)
+        return value.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    return str(value)
+
+
+def _is_expired(expires_at: Any, now: Optional[dt.datetime] = None) -> bool:
+    if expires_at is None:
+        return False
+    ref = now or _utcnow()
+    if isinstance(expires_at, str):
+        s = expires_at.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        expires_at = dt.datetime.fromisoformat(s)
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=dt.timezone.utc)
+    return expires_at <= ref
+
+
+def _normalize_platform(raw: str) -> str:
+    p = str(raw or "windows").strip().lower()
+    if p in ("mac", "darwin", "osx", "macos"):
+        return "macos"
+    if p in ("android", "mobile", "apk"):
+        return "android"
+    return "windows"
+
+
+def serialize_device(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "device_id": str(row.get("device_id") or ""),
+        "device_name": str(row.get("device_name") or ""),
+        "platform": str(row.get("platform") or "windows"),
+        "first_seen": _iso(row.get("first_seen")),
+        "last_seen": _iso(row.get("last_seen")),
+    }
+
+
+def serialize_license(row: dict[str, Any], devices: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+    now = _utcnow()
+    status = str(row.get("status") or "unused")
+    expires_at = row.get("expires_at")
+    expired = status != "revoked" and _is_expired(expires_at, now)
+    effective_status = "expired" if expired else status
+    dev_list = [serialize_device(d) for d in (devices or [])]
+    return {
+        "id": int(row["id"]),
+        "code_last4": str(row.get("code_last4") or ""),
+        "customer_label": str(row.get("customer_label") or ""),
+        "plan": str(row.get("plan") or "monthly"),
+        "duration_days": int(row["duration_days"]) if row.get("duration_days") is not None else None,
+        "max_devices": int(row.get("max_devices") or 2),
+        "status": status,
+        "effective_status": effective_status,
+        "is_expired": expired,
+        "created_at": _iso(row.get("created_at")),
+        "activated_at": _iso(row.get("activated_at")),
+        "expires_at": _iso(expires_at),
+        "payment_ref": str(row.get("payment_ref") or ""),
+        "notes": str(row.get("notes") or ""),
+        "devices_used": len(dev_list),
+        "devices": dev_list,
+    }
+
+
+class LicenseError(Exception):
+    """Erreur métier de licence avec code HTTP associé."""
+
+    def __init__(self, code: str, message: str, http_status: int = 400, extra: Optional[dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.http_status = http_status
+        self.extra = extra or {}
+
+
+class PostgresLicenseStore:
+    """Stockage persistant PostgreSQL (Neon) via psycopg 3."""
+
+    def __init__(self, database_url: str) -> None:
+        self.database_url = str(database_url or "").strip()
+        if not self.database_url:
+            raise ValueError("DATABASE_URL manquant.")
+
+    def _connect(self) -> Any:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        return psycopg.connect(self.database_url, row_factory=dict_row, connect_timeout=10)
+
+    def _init_schema_sync(self) -> None:
+        with self._connect() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(SCHEMA_SQL)
+
+    async def init_schema(self) -> None:
+        await asyncio.to_thread(self._init_schema_sync)
+        logger.info("Schéma PostgreSQL des licences vérifié / initialisé.")
+
+    def _ping_sync(self) -> bool:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 AS ok")
+                row = cur.fetchone()
+                return bool(row and row.get("ok") == 1)
+
+    async def ping(self) -> bool:
+        return await asyncio.to_thread(self._ping_sync)
+
+    def _create_licenses_sync(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        with self._connect() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    for rec in records:
+                        cur.execute(
+                            """
+                            INSERT INTO licenses (
+                                code_hash, code_last4, customer_label, plan, duration_days,
+                                max_devices, status, payment_ref, notes
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, 'unused', %s, %s)
+                            RETURNING *
+                            """,
+                            (
+                                rec["code_hash"],
+                                rec["code_last4"],
+                                rec.get("customer_label", ""),
+                                rec["plan"],
+                                rec.get("duration_days"),
+                                int(rec.get("max_devices") or 2),
+                                rec.get("payment_ref", ""),
+                                rec.get("notes", ""),
+                            ),
+                        )
+                        row = cur.fetchone()
+                        out.append(serialize_license(row, []))
+        return out
+
+    async def create_licenses(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._create_licenses_sync, records)
+
+    def _get_license_with_devices_sync(self, license_id: int) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM licenses WHERE id = %s", (int(license_id),))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                cur.execute(
+                    "SELECT * FROM license_devices WHERE license_id = %s ORDER BY first_seen ASC",
+                    (int(license_id),),
+                )
+                devs = cur.fetchall() or []
+                return serialize_license(row, devs)
+
+    async def get_license_by_id(self, license_id: int) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_license_with_devices_sync, license_id)
+
+    def _get_license_by_payment_ref_sync(self, payment_ref: str) -> Optional[dict[str, Any]]:
+        if not payment_ref:
+            return None
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM licenses WHERE payment_ref = %s ORDER BY id DESC LIMIT 1",
+                    (payment_ref,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                cur.execute(
+                    "SELECT * FROM license_devices WHERE license_id = %s ORDER BY first_seen ASC",
+                    (int(row["id"]),),
+                )
+                devs = cur.fetchall() or []
+                return serialize_license(row, devs)
+
+    async def get_license_by_payment_ref(self, payment_ref: str) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_license_by_payment_ref_sync, payment_ref)
+
+    def _activate_device_sync(
+        self,
+        code_hash: str,
+        device_id: str,
+        device_name: str,
+        platform: str,
+    ) -> dict[str, Any]:
+        now = _utcnow()
+        norm_platform = _normalize_platform(platform)
+        with self._connect() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM licenses WHERE code_hash = %s FOR UPDATE", (code_hash,))
+                    lic = cur.fetchone()
+                    if not lic:
+                        raise LicenseError("invalid_code", "Clé de licence invalide.", 404)
+                    if lic["status"] == "revoked":
+                        raise LicenseError("license_revoked", "Cette licence a été révoquée.", 403)
+                    if _is_expired(lic["expires_at"], now):
+                        raise LicenseError("license_expired", "Cette licence a expiré.", 403)
+
+                    cur.execute(
+                        "SELECT * FROM license_devices WHERE license_id = %s ORDER BY first_seen ASC",
+                        (lic["id"],),
+                    )
+                    devs = cur.fetchall() or []
+                    existing = next((d for d in devs if d["device_id"] == device_id), None)
+
+                    if existing is None and len(devs) >= int(lic["max_devices"]):
+                        raise LicenseError(
+                            "max_devices_reached",
+                            f"Limite atteinte ({lic['max_devices']} appareils maximum). Désactivez un appareil existant ou contactez le support.",
+                            409,
+                            extra={
+                                "max_devices": int(lic["max_devices"]),
+                                "devices_used": len(devs),
+                                "devices": [serialize_device(d) for d in devs],
+                            },
+                        )
+
+                    # Démarrer activated_at et expires_at UNIQUEMENT au 1er usage
+                    activated_at = lic["activated_at"]
+                    expires_at = lic["expires_at"]
+                    if lic["status"] == "unused" or activated_at is None:
+                        activated_at = now
+                        dur = lic["duration_days"]
+                        expires_at = (now + dt.timedelta(days=int(dur))) if dur is not None else None
+                        cur.execute(
+                            """
+                            UPDATE licenses
+                            SET status = 'active', activated_at = %s, expires_at = %s
+                            WHERE id = %s
+                            RETURNING *
+                            """,
+                            (activated_at, expires_at, lic["id"]),
+                        )
+                        lic = cur.fetchone()
+
+                    if existing is not None:
+                        cur.execute(
+                            """
+                            UPDATE license_devices
+                            SET device_name = %s, platform = %s, last_seen = %s
+                            WHERE id = %s
+                            """,
+                            (device_name or existing["device_name"], norm_platform, now, existing["id"]),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            INSERT INTO license_devices (license_id, device_id, device_name, platform, first_seen, last_seen)
+                            VALUES (%s, %s, %s, %s, %s, %s)
+                            """,
+                            (lic["id"], device_id, device_name or device_id, norm_platform, now, now),
+                        )
+
+                    cur.execute(
+                        "SELECT * FROM license_devices WHERE license_id = %s ORDER BY first_seen ASC",
+                        (lic["id"],),
+                    )
+                    updated_devs = cur.fetchall() or []
+                    return serialize_license(lic, updated_devs)
+
+    async def activate_device(
+        self,
+        code_hash: str,
+        device_id: str,
+        device_name: str,
+        platform: str,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self._activate_device_sync, code_hash, device_id, device_name, platform)
+
+    def _check_device_sync(self, license_id: int, device_id: str) -> dict[str, Any]:
+        now = _utcnow()
+        with self._connect() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM licenses WHERE id = %s FOR UPDATE", (int(license_id),))
+                    lic = cur.fetchone()
+                    if not lic:
+                        raise LicenseError("license_not_found", "Licence introuvable.", 404)
+                    if lic["status"] == "revoked":
+                        raise LicenseError("license_revoked", "Cette licence a été révoquée.", 403)
+                    if lic["status"] != "active":
+                        raise LicenseError("license_not_active", "Cette licence n'est pas active.", 403)
+                    if _is_expired(lic["expires_at"], now):
+                        raise LicenseError("license_expired", "Cette licence a expiré.", 403)
+
+                    cur.execute(
+                        "SELECT * FROM license_devices WHERE license_id = %s ORDER BY first_seen ASC",
+                        (lic["id"],),
+                    )
+                    devs = cur.fetchall() or []
+                    existing = next((d for d in devs if d["device_id"] == device_id), None)
+                    if existing is None:
+                        raise LicenseError(
+                            "device_not_authorized",
+                            "Cet appareil n'est plus autorisé sur cette licence.",
+                            403,
+                            extra={"devices_used": len(devs), "max_devices": int(lic["max_devices"])},
+                        )
+                    cur.execute(
+                        "UPDATE license_devices SET last_seen = %s WHERE id = %s",
+                        (now, existing["id"]),
+                    )
+                    existing["last_seen"] = now
+                    return serialize_license(lic, devs)
+
+    async def check_device(self, license_id: int, device_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._check_device_sync, license_id, device_id)
+
+    def _deactivate_device_sync(self, license_id: int, device_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM licenses WHERE id = %s FOR UPDATE", (int(license_id),))
+                    lic = cur.fetchone()
+                    if not lic:
+                        raise LicenseError("license_not_found", "Licence introuvable.", 404)
+                    cur.execute(
+                        "DELETE FROM license_devices WHERE license_id = %s AND device_id = %s",
+                        (lic["id"], device_id),
+                    )
+                    removed = cur.rowcount > 0
+                    cur.execute(
+                        "SELECT * FROM license_devices WHERE license_id = %s ORDER BY first_seen ASC",
+                        (lic["id"],),
+                    )
+                    devs = cur.fetchall() or []
+                    res = serialize_license(lic, devs)
+                    res["removed"] = removed
+                    return res
+
+    async def deactivate_device(self, license_id: int, device_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._deactivate_device_sync, license_id, device_id)
+
+    def _list_licenses_sync(self, query: str = "", status: str = "all") -> list[dict[str, Any]]:
+        q = str(query or "").strip().lower()
+        st = str(status or "all").strip().lower()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                if q:
+                    like = f"%{q}%"
+                    cur.execute(
+                        """
+                        SELECT * FROM licenses
+                        WHERE LOWER(customer_label) LIKE %s
+                           OR LOWER(code_last4) LIKE %s
+                           OR LOWER(payment_ref) LIKE %s
+                           OR LOWER(notes) LIKE %s
+                        ORDER BY created_at DESC, id DESC
+                        """,
+                        (like, like, like, like),
+                    )
+                else:
+                    cur.execute("SELECT * FROM licenses ORDER BY created_at DESC, id DESC")
+                rows = cur.fetchall() or []
+                if not rows:
+                    return []
+                ids = [int(r["id"]) for r in rows]
+                cur.execute(
+                    "SELECT * FROM license_devices WHERE license_id = ANY(%s) ORDER BY first_seen ASC",
+                    (ids,),
+                )
+                devs_by_lic: dict[int, list[dict[str, Any]]] = {}
+                for d in cur.fetchall() or []:
+                    devs_by_lic.setdefault(int(d["license_id"]), []).append(d)
+                out: list[dict[str, Any]] = []
+                for r in rows:
+                    item = serialize_license(r, devs_by_lic.get(int(r["id"]), []))
+                    if st and st != "all" and item["effective_status"] != st:
+                        continue
+                    out.append(item)
+                return out
+
+    async def list_licenses(self, query: str = "", status: str = "all") -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_licenses_sync, query, status)
+
+    def _revoke_license_sync(self, license_id: int) -> dict[str, Any]:
+        with self._connect() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE licenses SET status = 'revoked' WHERE id = %s RETURNING *",
+                        (int(license_id),),
+                    )
+                    lic = cur.fetchone()
+                    if not lic:
+                        raise LicenseError("license_not_found", "Licence introuvable.", 404)
+                    cur.execute(
+                        "SELECT * FROM license_devices WHERE license_id = %s ORDER BY first_seen ASC",
+                        (lic["id"],),
+                    )
+                    return serialize_license(lic, cur.fetchall() or [])
+
+    async def revoke_license(self, license_id: int) -> dict[str, Any]:
+        return await asyncio.to_thread(self._revoke_license_sync, license_id)
+
+    def _extend_license_sync(self, license_id: int, days: int) -> dict[str, Any]:
+        now = _utcnow()
+        add_days = int(days)
+        if add_days <= 0:
+            raise LicenseError("invalid_days", "Le nombre de jours doit être strictement positif.", 400)
+        with self._connect() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM licenses WHERE id = %s FOR UPDATE", (int(license_id),))
+                    lic = cur.fetchone()
+                    if not lic:
+                        raise LicenseError("license_not_found", "Licence introuvable.", 404)
+                    if lic["plan"] == "lifetime" and lic["expires_at"] is None:
+                        new_exp = None
+                        new_dur = None
+                    elif lic["status"] == "unused" and lic["activated_at"] is None:
+                        new_exp = None
+                        new_dur = int(lic["duration_days"] or 0) + add_days
+                    else:
+                        base = lic["expires_at"]
+                        if base is None or _is_expired(base, now):
+                            base = now
+                        new_exp = base + dt.timedelta(days=add_days)
+                        new_dur = int(lic["duration_days"] or 0) + add_days if lic["duration_days"] is not None else None
+                    new_status = "active" if lic["status"] == "revoked" else lic["status"]
+                    cur.execute(
+                        """
+                        UPDATE licenses
+                        SET expires_at = %s, duration_days = %s, status = %s
+                        WHERE id = %s
+                        RETURNING *
+                        """,
+                        (new_exp, new_dur, new_status, lic["id"]),
+                    )
+                    updated = cur.fetchone()
+                    cur.execute(
+                        "SELECT * FROM license_devices WHERE license_id = %s ORDER BY first_seen ASC",
+                        (lic["id"],),
+                    )
+                    return serialize_license(updated, cur.fetchall() or [])
+
+    async def extend_license(self, license_id: int, days: int) -> dict[str, Any]:
+        return await asyncio.to_thread(self._extend_license_sync, license_id, days)
+
+    def _reset_devices_sync(self, license_id: int) -> dict[str, Any]:
+        with self._connect() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM licenses WHERE id = %s FOR UPDATE", (int(license_id),))
+                    lic = cur.fetchone()
+                    if not lic:
+                        raise LicenseError("license_not_found", "Licence introuvable.", 404)
+                    cur.execute("DELETE FROM license_devices WHERE license_id = %s", (lic["id"],))
+                    return serialize_license(lic, [])
+
+    async def reset_devices(self, license_id: int) -> dict[str, Any]:
+        return await asyncio.to_thread(self._reset_devices_sync, license_id)
+
+    def _record_payment_event_sync(
+        self,
+        provider: str,
+        external_ref: str,
+        amount: float,
+        currency: str,
+        status: str,
+    ) -> tuple[bool, dict[str, Any]]:
+        with self._connect() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO payment_events (provider, external_ref, amount, currency, status)
+                        VALUES (%s, %s, %s, %s, %s)
+                        ON CONFLICT (external_ref) DO NOTHING
+                        RETURNING *
+                        """,
+                        (provider, external_ref, amount, currency, status),
+                    )
+                    row = cur.fetchone()
+                    if row is not None:
+                        return True, dict(row)
+                    cur.execute("SELECT * FROM payment_events WHERE external_ref = %s", (external_ref,))
+                    existing = cur.fetchone()
+                    return False, dict(existing) if existing else {}
+
+    async def record_payment_event_idempotent(
+        self,
+        provider: str,
+        external_ref: str,
+        amount: float,
+        currency: str,
+        status: str,
+    ) -> tuple[bool, dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._record_payment_event_sync, provider, external_ref, amount, currency, status
+        )
+
+    def _link_payment_event_sync(self, event_id: int, license_id: Optional[int], status: str) -> None:
+        with self._connect() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE payment_events SET license_id = %s, status = %s WHERE id = %s",
+                        (license_id, status, int(event_id)),
+                    )
+
+    async def link_payment_event_license(self, event_id: int, license_id: Optional[int], status: str) -> None:
+        await asyncio.to_thread(self._link_payment_event_sync, event_id, license_id, status)
+
+
+class InMemoryLicenseStore:
+    """Store en mémoire UNIQUEMENT pour les tests automatisés sans serveur Postgres local."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._lic_seq = 0
+        self._dev_seq = 0
+        self._evt_seq = 0
+        self._licenses: dict[int, dict[str, Any]] = {}
+        self._hash_index: dict[str, int] = {}
+        self._devices: dict[int, list[dict[str, Any]]] = {}
+        self._events: dict[str, dict[str, Any]] = {}
+
+    async def init_schema(self) -> None:
+        return None
+
+    async def ping(self) -> bool:
+        return True
+
+    async def create_licenses(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        now = _utcnow()
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            for rec in records:
+                ch = rec["code_hash"]
+                if ch in self._hash_index:
+                    raise LicenseError("duplicate_code", "Hash de licence déjà présent.", 409)
+                self._lic_seq += 1
+                lid = self._lic_seq
+                row = {
+                    "id": lid,
+                    "code_hash": ch,
+                    "code_last4": rec["code_last4"],
+                    "customer_label": rec.get("customer_label", ""),
+                    "plan": rec["plan"],
+                    "duration_days": rec.get("duration_days"),
+                    "max_devices": int(rec.get("max_devices") or 2),
+                    "status": "unused",
+                    "created_at": now,
+                    "activated_at": None,
+                    "expires_at": None,
+                    "payment_ref": rec.get("payment_ref", ""),
+                    "notes": rec.get("notes", ""),
+                }
+                self._licenses[lid] = row
+                self._hash_index[ch] = lid
+                self._devices[lid] = []
+                out.append(serialize_license(row, []))
+        return out
+
+    async def get_license_by_id(self, license_id: int) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._licenses.get(int(license_id))
+            if not row:
+                return None
+            return serialize_license(row, list(self._devices.get(int(license_id), [])))
+
+    async def get_license_by_payment_ref(self, payment_ref: str) -> Optional[dict[str, Any]]:
+        if not payment_ref:
+            return None
+        with self._lock:
+            for lid in sorted(self._licenses.keys(), reverse=True):
+                row = self._licenses[lid]
+                if row.get("payment_ref") == payment_ref:
+                    return serialize_license(row, list(self._devices.get(lid, [])))
+        return None
+
+    async def activate_device(
+        self, code_hash: str, device_id: str, device_name: str, platform: str
+    ) -> dict[str, Any]:
+        now = _utcnow()
+        norm_platform = _normalize_platform(platform)
+        with self._lock:
+            lid = self._hash_index.get(code_hash)
+            if lid is None:
+                raise LicenseError("invalid_code", "Clé de licence invalide.", 404)
+            lic = self._licenses[lid]
+            if lic["status"] == "revoked":
+                raise LicenseError("license_revoked", "Cette licence a été révoquée.", 403)
+            if _is_expired(lic["expires_at"], now):
+                raise LicenseError("license_expired", "Cette licence a expiré.", 403)
+            devs = self._devices[lid]
+            existing = next((d for d in devs if d["device_id"] == device_id), None)
+            if existing is None and len(devs) >= int(lic["max_devices"]):
+                raise LicenseError(
+                    "max_devices_reached",
+                    f"Limite atteinte ({lic['max_devices']} appareils maximum).",
+                    409,
+                    extra={
+                        "max_devices": int(lic["max_devices"]),
+                        "devices_used": len(devs),
+                        "devices": [serialize_device(d) for d in devs],
+                    },
+                )
+            if lic["status"] == "unused" or lic["activated_at"] is None:
+                lic["status"] = "active"
+                lic["activated_at"] = now
+                dur = lic["duration_days"]
+                lic["expires_at"] = (now + dt.timedelta(days=int(dur))) if dur is not None else None
+            if existing is not None:
+                existing["device_name"] = device_name or existing["device_name"]
+                existing["platform"] = norm_platform
+                existing["last_seen"] = now
+            else:
+                self._dev_seq += 1
+                devs.append(
+                    {
+                        "id": self._dev_seq,
+                        "license_id": lid,
+                        "device_id": device_id,
+                        "device_name": device_name or device_id,
+                        "platform": norm_platform,
+                        "first_seen": now,
+                        "last_seen": now,
+                    }
+                )
+            return serialize_license(lic, list(devs))
+
+    async def check_device(self, license_id: int, device_id: str) -> dict[str, Any]:
+        now = _utcnow()
+        with self._lock:
+            lic = self._licenses.get(int(license_id))
+            if not lic:
+                raise LicenseError("license_not_found", "Licence introuvable.", 404)
+            if lic["status"] == "revoked":
+                raise LicenseError("license_revoked", "Cette licence a été révoquée.", 403)
+            if lic["status"] != "active":
+                raise LicenseError("license_not_active", "Cette licence n'est pas active.", 403)
+            if _is_expired(lic["expires_at"], now):
+                raise LicenseError("license_expired", "Cette licence a expiré.", 403)
+            devs = self._devices[lic["id"]]
+            existing = next((d for d in devs if d["device_id"] == device_id), None)
+            if existing is None:
+                raise LicenseError(
+                    "device_not_authorized",
+                    "Cet appareil n'est plus autorisé sur cette licence.",
+                    403,
+                    extra={"devices_used": len(devs), "max_devices": int(lic["max_devices"])},
+                )
+            existing["last_seen"] = now
+            return serialize_license(lic, list(devs))
+
+    async def deactivate_device(self, license_id: int, device_id: str) -> dict[str, Any]:
+        with self._lock:
+            lic = self._licenses.get(int(license_id))
+            if not lic:
+                raise LicenseError("license_not_found", "Licence introuvable.", 404)
+            devs = self._devices[lic["id"]]
+            before = len(devs)
+            self._devices[lic["id"]] = [d for d in devs if d["device_id"] != device_id]
+            res = serialize_license(lic, list(self._devices[lic["id"]]))
+            res["removed"] = len(self._devices[lic["id"]]) < before
+            return res
+
+    async def list_licenses(self, query: str = "", status: str = "all") -> list[dict[str, Any]]:
+        q = str(query or "").strip().lower()
+        st = str(status or "all").strip().lower()
+        with self._lock:
+            out: list[dict[str, Any]] = []
+            for lid in sorted(self._licenses.keys(), reverse=True):
+                row = self._licenses[lid]
+                if q:
+                    hay = " ".join(
+                        [
+                            str(row.get("customer_label") or ""),
+                            str(row.get("code_last4") or ""),
+                            str(row.get("payment_ref") or ""),
+                            str(row.get("notes") or ""),
+                        ]
+                    ).lower()
+                    if q not in hay:
+                        continue
+                item = serialize_license(row, list(self._devices.get(lid, [])))
+                if st and st != "all" and item["effective_status"] != st:
+                    continue
+                out.append(item)
+            return out
+
+    async def revoke_license(self, license_id: int) -> dict[str, Any]:
+        with self._lock:
+            lic = self._licenses.get(int(license_id))
+            if not lic:
+                raise LicenseError("license_not_found", "Licence introuvable.", 404)
+            lic["status"] = "revoked"
+            return serialize_license(lic, list(self._devices[lic["id"]]))
+
+    async def extend_license(self, license_id: int, days: int) -> dict[str, Any]:
+        now = _utcnow()
+        add_days = int(days)
+        if add_days <= 0:
+            raise LicenseError("invalid_days", "Le nombre de jours doit être strictement positif.", 400)
+        with self._lock:
+            lic = self._licenses.get(int(license_id))
+            if not lic:
+                raise LicenseError("license_not_found", "Licence introuvable.", 404)
+            if lic["plan"] == "lifetime" and lic["expires_at"] is None:
+                pass
+            elif lic["status"] == "unused" and lic["activated_at"] is None:
+                lic["duration_days"] = int(lic["duration_days"] or 0) + add_days
+            else:
+                base = lic["expires_at"]
+                if base is None or _is_expired(base, now):
+                    base = now
+                lic["expires_at"] = base + dt.timedelta(days=add_days)
+                if lic["duration_days"] is not None:
+                    lic["duration_days"] = int(lic["duration_days"]) + add_days
+            if lic["status"] == "revoked":
+                lic["status"] = "active"
+            return serialize_license(lic, list(self._devices[lic["id"]]))
+
+    async def reset_devices(self, license_id: int) -> dict[str, Any]:
+        with self._lock:
+            lic = self._licenses.get(int(license_id))
+            if not lic:
+                raise LicenseError("license_not_found", "Licence introuvable.", 404)
+            self._devices[lic["id"]] = []
+            return serialize_license(lic, [])
+
+    async def record_payment_event_idempotent(
+        self, provider: str, external_ref: str, amount: float, currency: str, status: str
+    ) -> tuple[bool, dict[str, Any]]:
+        with self._lock:
+            if external_ref in self._events:
+                return False, dict(self._events[external_ref])
+            self._evt_seq += 1
+            evt = {
+                "id": self._evt_seq,
+                "provider": provider,
+                "external_ref": external_ref,
+                "amount": amount,
+                "currency": currency,
+                "status": status,
+                "license_id": None,
+                "created_at": _iso(_utcnow()),
+            }
+            self._events[external_ref] = evt
+            return True, dict(evt)
+
+    async def link_payment_event_license(self, event_id: int, license_id: Optional[int], status: str) -> None:
+        with self._lock:
+            for evt in self._events.values():
+                if int(evt["id"]) == int(event_id):
+                    evt["license_id"] = license_id
+                    evt["status"] = status
+                    return
+
+    # Helper pratique pour tests d'expiration
+    def force_expires_at(self, license_id: int, when: Optional[dt.datetime]) -> None:
+        with self._lock:
+            self._licenses[int(license_id)]["expires_at"] = when
