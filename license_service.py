@@ -24,67 +24,76 @@ from license_crypto import (
     sign_license_token,
     verify_license_token,
 )
-from license_db import PLAN_DURATION_DAYS, VALID_PLANS, LicenseError
+from license_db import PLAN_DEFAULT_MAX_DEVICES, PLAN_DURATION_DAYS, VALID_PLANS, LicenseError
 
 logger = logging.getLogger("netdrop.license.service")
 
+PUBLIC_CURRENCY = "FCFA"
+PUBLIC_TRIAL_DAYS = 7
+
 DEFAULT_OFFERS: list[dict[str, Any]] = [
     {
-        "plan": "trial",
-        "label": "Essai 7 jours",
-        "price": 0,
-        "currency": "XAF",
-        "duration_days": 7,
-        "max_devices": 2,
-    },
-    {
-        "plan": "monthly",
-        "label": "Mensuel",
-        "price": 2000,
-        "currency": "XAF",
+        "plan": "starter_monthly",
+        "label": "Essentiel",
+        "price": 1000,
+        "currency": "FCFA",
         "duration_days": 30,
         "max_devices": 2,
     },
     {
-        "plan": "quarterly",
-        "label": "Trimestriel",
-        "price": 5000,
-        "currency": "XAF",
-        "duration_days": 90,
-        "max_devices": 2,
+        "plan": "plus_monthly",
+        "label": "Plus",
+        "price": 2000,
+        "currency": "FCFA",
+        "duration_days": 30,
+        "max_devices": 5,
     },
     {
-        "plan": "yearly",
-        "label": "Annuel",
-        "price": 15000,
-        "currency": "XAF",
+        "plan": "business_monthly",
+        "label": "Business",
+        "price": 10000,
+        "currency": "FCFA",
+        "duration_days": 30,
+        "max_devices": 90,
+    },
+    {
+        "plan": "enterprise_annual",
+        "label": "Entreprise Annuel",
+        "price": 40000,
+        "currency": "FCFA",
         "duration_days": 365,
-        "max_devices": 2,
+        "max_devices": 300,
     },
     {
         "plan": "lifetime",
         "label": "À vie",
-        "price": 35000,
-        "currency": "XAF",
+        "price": 100000,
+        "currency": "FCFA",
         "duration_days": None,
-        "max_devices": 2,
+        "max_devices": 300,
     },
 ]
 
 DEFAULT_FREE_LIMITS: dict[str, Any] = {
-    "daily_transfers": 5,
-    "max_file_mb": 200,
-    "multi_recipients": False,
-    "remote_explorer": False,
-    "browser_adblock_pro": False,
+    "p2p_transfers_per_day": 5,
+    "p2p_max_file_mb": 500,
+    "video_downloads_per_day": 3,
+    "video_max_height": 720,
+    "video_max_concurrent": 1,
+    "browser_unlimited": True,
 }
 
 PLAN_LABELS_FR: dict[str, str] = {
-    "trial": "Essai 7 jours",
-    "monthly": "Mensuel (30 jours)",
-    "quarterly": "Trimestriel (90 jours)",
-    "yearly": "Annuel (365 jours)",
+    "starter_monthly": "Essentiel",
+    "plus_monthly": "Plus",
+    "business_monthly": "Business",
+    "enterprise_annual": "Entreprise Annuel",
     "lifetime": "À vie",
+    # Plans legacy conservés pour compatibilité avec les anciennes entrées DB
+    "trial": "Essai 7 jours",
+    "monthly": "Mensuel (legacy)",
+    "quarterly": "Trimestriel (legacy)",
+    "yearly": "Annuel (legacy)",
 }
 
 
@@ -137,12 +146,21 @@ def build_whatsapp_message(
     plan: str,
     max_devices: int,
     customer_label: str = "",
+    duration_days: Optional[int] = None,
 ) -> str:
     label = PLAN_LABELS_FR.get(plan, plan)
+    if plan == "lifetime" or duration_days is None:
+        dur_text = "À vie (illimité)"
+    else:
+        dur_text = f"{int(duration_days)} jours"
+    dev_word = "appareil" if int(max_devices) == 1 else "appareils"
     greeting = f"Bonjour {customer_label} !\n\n" if customer_label else "Bonjour !\n\n"
     return (
         f"{greeting}"
-        f"Voici votre clé d'activation NetDrop Pro ({label} • jusqu'à {max_devices} appareils) :\n\n"
+        f"Voici votre clé d'activation NetDrop Pro :\n"
+        f"- Offre : {label}\n"
+        f"- Durée : {dur_text}\n"
+        f"- Appareils max : {int(max_devices)} {dev_word}\n\n"
         f"{code}\n\n"
         "Comment l'activer :\n"
         "1. Ouvrez NetDrop sur votre PC ou téléphone Android.\n"
@@ -274,14 +292,24 @@ class LicenseService:
     def get_public_config(self) -> dict[str, Any]:
         offers = _safe_json_env("LICENSE_OFFERS_JSON", DEFAULT_OFFERS)
         free_limits = _safe_json_env("LICENSE_FREE_LIMITS_JSON", DEFAULT_FREE_LIMITS)
+        wa_on = bool(self.support_whatsapp)
+        sp_on = bool(self.singpay_secret)
+        ls_on = bool(self.lemonsqueezy_secret)
         return {
             "ok": True,
+            "currency": PUBLIC_CURRENCY,
+            "trial_days": PUBLIC_TRIAL_DAYS,
             "offers": offers,
             "free_limits": free_limits,
             "support_whatsapp": self.support_whatsapp,
-            "whatsapp_enabled": bool(self.support_whatsapp),
-            "singpay_enabled": bool(self.singpay_secret),
-            "lemonsqueezy_enabled": bool(self.lemonsqueezy_secret),
+            "payment_methods": {
+                "whatsapp": wa_on,
+                "singpay": sp_on,
+                "lemonsqueezy": ls_on,
+            },
+            "whatsapp_enabled": wa_on,
+            "singpay_enabled": sp_on,
+            "lemonsqueezy_enabled": ls_on,
             "public_key_b64": self.public_key_b64,
         }
 
@@ -395,20 +423,22 @@ class LicenseService:
         plan: str,
         quantity: int = 1,
         customer_label: str = "",
-        max_devices: int = 2,
+        max_devices: Optional[int] = None,
         duration_days: Optional[int] = None,
         payment_ref: str = "",
         notes: str = "",
     ) -> list[dict[str, Any]]:
         store = self._require_store()
-        eff_plan = str(plan or "monthly").strip().lower()
+        eff_plan = str(plan or "starter_monthly").strip().lower()
         if eff_plan not in VALID_PLANS:
             raise LicenseError("invalid_plan", f"Plan invalide ({eff_plan}).", 400)
         qty = max(1, min(50, int(quantity or 1)))
-        max_dev = max(1, min(20, int(max_devices or 2)))
-        eff_days = duration_days if duration_days is not None else PLAN_DURATION_DAYS[eff_plan]
-        if eff_plan == "lifetime" and duration_days is None:
+        default_max_dev = PLAN_DEFAULT_MAX_DEVICES.get(eff_plan, 2)
+        max_dev = max(1, min(1000, int(max_devices if max_devices is not None else default_max_dev)))
+        if eff_plan == "lifetime":
             eff_days = None
+        else:
+            eff_days = duration_days if duration_days is not None else PLAN_DURATION_DAYS[eff_plan]
 
         plain_codes: list[str] = []
         records: list[dict[str, Any]] = []
@@ -438,6 +468,7 @@ class LicenseService:
                         plan=eff_plan,
                         max_devices=max_dev,
                         customer_label=str(customer_label or "").strip(),
+                        duration_days=int(eff_days) if eff_days is not None else None,
                     ),
                     "license": lic,
                 }
@@ -450,13 +481,16 @@ class LicenseService:
         try:
             self._require_admin(request)
             data = await self._read_json(request)
+            plan = str(data.get("plan") or "starter_monthly").strip().lower()
             custom_days = data.get("duration_days")
             eff_days = int(custom_days) if custom_days not in (None, "") else None
+            raw_max_dev = data.get("max_devices")
+            eff_max_dev = int(raw_max_dev) if raw_max_dev not in (None, "") else None
             created = await self._issue_licenses(
-                plan=str(data.get("plan") or "monthly"),
+                plan=plan,
                 quantity=int(data.get("quantity") or data.get("count") or 1),
                 customer_label=str(data.get("customer_label") or ""),
-                max_devices=int(data.get("max_devices") or 2),
+                max_devices=eff_max_dev,
                 duration_days=eff_days,
                 payment_ref=str(data.get("payment_ref") or ""),
                 notes=str(data.get("notes") or ""),
@@ -566,9 +600,9 @@ class LicenseService:
             if not confirmed:
                 return web.json_response({"ok": True, "processed": False, "status": status})
 
-            plan = str(payload.get("plan") or (payload.get("metadata") or {}).get("plan") or "monthly").strip().lower()
+            plan = str(payload.get("plan") or (payload.get("metadata") or {}).get("plan") or "starter_monthly").strip().lower()
             if plan not in VALID_PLANS:
-                plan = "monthly"
+                plan = "starter_monthly"
             customer = str(
                 payload.get("customer_label")
                 or payload.get("client_msisdn")
@@ -580,7 +614,7 @@ class LicenseService:
                 plan=plan,
                 quantity=1,
                 customer_label=customer,
-                max_devices=2,
+                max_devices=PLAN_DEFAULT_MAX_DEVICES.get(plan, 2),
                 payment_ref=f"singpay:{external_ref}",
                 notes="Créée automatiquement via webhook SingPay",
             )
@@ -633,9 +667,9 @@ class LicenseService:
                 return web.json_response({"ok": True, "duplicate": True, "event_id": evt.get("id")})
 
             order_ref = f"ls:{attrs.get('order_id') or data_id}"
-            plan = str(custom_data.get("plan") or "monthly").strip().lower()
+            plan = str(custom_data.get("plan") or "starter_monthly").strip().lower()
             if plan not in VALID_PLANS:
-                plan = "monthly"
+                plan = "starter_monthly"
             customer = str(
                 custom_data.get("customer_label")
                 or attrs.get("user_email")
@@ -652,7 +686,7 @@ class LicenseService:
                     plan=plan,
                     quantity=1,
                     customer_label=customer,
-                    max_devices=2,
+                    max_devices=PLAN_DEFAULT_MAX_DEVICES.get(plan, 2),
                     payment_ref=order_ref,
                     notes=f"Créée via LemonSqueezy ({event_name})",
                 )

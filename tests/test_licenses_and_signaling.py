@@ -31,6 +31,9 @@ async def test_ddl_and_no_sqlite() -> None:
     print("[1/11] Audit schéma PostgreSQL (Neon) & zéro SQLite...")
     for table in ("licenses", "license_devices", "payment_events"):
         assert f"CREATE TABLE IF NOT EXISTS {table}" in SCHEMA_SQL, f"Table manquante: {table}"
+    assert "ALTER TABLE licenses DROP CONSTRAINT IF EXISTS licenses_plan_check" in SCHEMA_SQL
+    for p in ("starter_monthly", "plus_monthly", "business_monthly", "enterprise_annual", "lifetime", "monthly"):
+        assert f"'{p}'" in SCHEMA_SQL, f"Plan manquant dans SCHEMA_SQL: {p}"
     assert "code_hash TEXT NOT NULL UNIQUE" in SCHEMA_SQL
     assert "UNIQUE (license_id, device_id)" in SCHEMA_SQL
     assert "external_ref TEXT NOT NULL UNIQUE" in SCHEMA_SQL
@@ -80,18 +83,39 @@ async def test_full_suite() -> None:
             async with http_sess.get(f"{base_http}/api/license/config") as r:
                 assert r.status == 200
                 cfg = await r.json()
+                assert cfg["currency"] == "FCFA"
+                assert cfg["trial_days"] == 7
                 assert cfg["support_whatsapp"] == "+24177000000"
+                assert cfg["payment_methods"] == {"whatsapp": True, "singpay": False, "lemonsqueezy": False}
                 assert cfg["whatsapp_enabled"] is True
                 assert cfg["singpay_enabled"] is False
                 assert cfg["lemonsqueezy_enabled"] is False
                 assert cfg["public_key_b64"] == pub_b64
-                assert len(cfg["offers"]) >= 5 and "free_limits" in cfg
+                assert cfg["free_limits"] == {
+                    "p2p_transfers_per_day": 5,
+                    "p2p_max_file_mb": 500,
+                    "video_downloads_per_day": 3,
+                    "video_max_height": 720,
+                    "video_max_concurrent": 1,
+                    "browser_unlimited": True,
+                }
+                offers_by_plan = {o["plan"]: o for o in cfg["offers"]}
+                assert set(offers_by_plan.keys()) == {
+                    "starter_monthly", "plus_monthly", "business_monthly", "enterprise_annual", "lifetime"
+                }
+                assert offers_by_plan["starter_monthly"]["price"] == 1000 and offers_by_plan["starter_monthly"]["max_devices"] == 2
+                assert offers_by_plan["plus_monthly"]["price"] == 2000 and offers_by_plan["plus_monthly"]["max_devices"] == 5
+                assert offers_by_plan["business_monthly"]["price"] == 10000 and offers_by_plan["business_monthly"]["max_devices"] == 90
+                assert offers_by_plan["enterprise_annual"]["price"] == 40000 and offers_by_plan["enterprise_annual"]["duration_days"] == 365 and offers_by_plan["enterprise_annual"]["max_devices"] == 300
+                assert offers_by_plan["lifetime"]["price"] == 100000 and offers_by_plan["lifetime"]["duration_days"] is None and offers_by_plan["lifetime"]["max_devices"] == 300
 
             async with http_sess.get(f"{base_http}/admin") as r:
                 assert r.status == 200
                 html = await r.text()
                 assert "sessionStorage" in html and "localStorage" not in html and "NetDrop Admin" in html
-            print("  OK -> /healthz, /api/license/config et /admin (sessionStorage only) OK")
+                assert "PLAN_DEFAULT_DEVICES" in html and "starter_monthly" in html and "enterprise_annual" in html
+                assert "1 000 FCFA" in html and "100 000 FCFA" in html and "+365 j" in html
+            print("  OK -> /healthz, /api/license/config (5 offres FCFA, trial_days=7, free_limits, payment_methods) et /admin OK")
 
             # [3] Non-régression WebSocket P2P complète
             print("[3/11] Non-régression WebSocket P2P (register, presence, relay, scan_nearby, ping)...")
@@ -302,7 +326,7 @@ async def test_full_suite() -> None:
             print("  OK -> 5 tentatives autorisées, 6e bloquée en 429")
 
             # [11] Webhooks SingPay & LemonSqueezy (503 désactivé, 401 invalide, HMAC valide + idempotence)
-            print("[11/11] Webhooks SingPay & LemonSqueezy (503 / 401 / HMAC / idempotence)...")
+            print("[11/12] Webhooks SingPay & LemonSqueezy (503 / 401 / HMAC / idempotence)...")
             async with http_sess.post(f"{base_http}/api/webhooks/singpay", json={}) as r:
                 assert r.status == 503
             async with http_sess.post(f"{base_http}/api/webhooks/lemonsqueezy", json={}) as r:
@@ -345,10 +369,59 @@ async def test_full_suite() -> None:
             ls_lic = await store.get_license_by_id(ls_lic_id)
             assert ls_lic is not None and ls_lic["effective_status"] == "revoked"
             print("  OK -> Webhooks SingPay & LemonSqueezy (HMAC + idempotence + révocation) OK")
+
+            # [12] Nouvelles offres (starter/plus/business/enterprise_annual/lifetime) + legacy monthly
+            print("[12/12] Création & règles pour les 5 nouvelles offres + legacy 'monthly'...")
+            expected_plans = [
+                ("starter_monthly", 30, 2, "Essentiel", "30 jours"),
+                ("plus_monthly", 30, 5, "Plus", "30 jours"),
+                ("business_monthly", 30, 90, "Business", "30 jours"),
+                ("enterprise_annual", 365, 300, "Entreprise Annuel", "365 jours"),
+                ("lifetime", None, 300, "À vie", "À vie"),
+                ("monthly", 30, 2, "Mensuel (legacy)", "30 jours"),
+            ]
+            for plan_id, exp_days, exp_max_dev, exp_label, exp_dur_txt in expected_plans:
+                async with http_sess.post(
+                    f"{base_http}/api/admin/licenses/create",
+                    headers=admin_hdrs,
+                    json={"customer_label": f"Client {plan_id}", "plan": plan_id, "quantity": 1},
+                ) as r:
+                    assert r.status == 201, f"{plan_id} -> HTTP {r.status}"
+                    it = (await r.json())["created"][0]
+                    lic = it["license"]
+                    assert lic["plan"] == plan_id
+                    assert lic["duration_days"] == exp_days, f"{plan_id}: {lic['duration_days']}"
+                    assert lic["max_devices"] == exp_max_dev, f"{plan_id}: {lic['max_devices']}"
+                    wa = it["whatsapp_message"]
+                    assert exp_label in wa and exp_dur_txt in wa and str(exp_max_dev) in wa and it["code"] in wa, wa
+                    if plan_id == "lifetime":
+                        # Activer et vérifier que lifetime n'expire jamais même si expires_at était forcé dans le passé
+                        async with http_sess.post(
+                            f"{base_http}/api/license/activate",
+                            headers={"X-Forwarded-For": "198.51.100.1"},
+                            json={"code": it["code"], "device_id": "LIFE-1", "platform": "windows"},
+                        ) as ra:
+                            assert ra.status == 200
+                            lt_act = await ra.json()
+                            lt_tok = lt_act["token"]
+                            assert lt_act["license"]["expires_at"] is None
+                            assert lt_act["payload"]["expires_at"] is None
+                            assert lt_act["license"]["is_expired"] is False
+                        store.force_expires_at(lic["id"], dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=10))
+                        async with http_sess.post(f"{base_http}/api/license/check", json={"token": lt_tok, "device_id": "LIFE-1"}) as rc:
+                            assert rc.status == 200
+                            lt_chk = await rc.json()
+                            assert lt_chk["license"]["expires_at"] is None and lt_chk["license"]["is_expired"] is False
+                        # Extend sur lifetime conserve expires_at=None et duration_days=None
+                        async with http_sess.post(f"{base_http}/api/admin/licenses/{lic['id']}/extend", headers=admin_hdrs, json={"days": 365}) as re_:
+                            assert re_.status == 200
+                            lt_ext = (await re_.json())["license"]
+                            assert lt_ext["expires_at"] is None and lt_ext["duration_days"] is None
+            print("  OK -> 5 nouvelles offres (90/300 app., lifetime illimité) + legacy 'monthly' OK")
     finally:
         await server.stop()
 
-    print("\nALL 11/11 NETDROP-SIGNALING LICENSE & WEBSOCKET TESTS PASSED!")
+    print("\nALL 12/12 NETDROP-SIGNALING LICENSE & WEBSOCKET TESTS PASSED!")
 
 
 if __name__ == "__main__":

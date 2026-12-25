@@ -17,16 +17,45 @@ from typing import Any, Optional
 
 logger = logging.getLogger("netdrop.license.db")
 
-VALID_PLANS = frozenset({"trial", "monthly", "quarterly", "yearly", "lifetime"})
+VALID_PLANS = frozenset({
+    "starter_monthly",
+    "plus_monthly",
+    "business_monthly",
+    "enterprise_annual",
+    "lifetime",
+    # Plans legacy conservés pour compatibilité avec les licences déjà créées
+    "trial",
+    "monthly",
+    "quarterly",
+    "yearly",
+})
 VALID_PLATFORMS = frozenset({"windows", "macos", "android"})
 VALID_STATUSES = frozenset({"unused", "active", "revoked"})
 
 PLAN_DURATION_DAYS: dict[str, Optional[int]] = {
+    "starter_monthly": 30,
+    "plus_monthly": 30,
+    "business_monthly": 30,
+    "enterprise_annual": 365,
+    "lifetime": None,
+    # Legacy
     "trial": 7,
     "monthly": 30,
     "quarterly": 90,
     "yearly": 365,
-    "lifetime": None,
+}
+
+PLAN_DEFAULT_MAX_DEVICES: dict[str, int] = {
+    "starter_monthly": 2,
+    "plus_monthly": 5,
+    "business_monthly": 90,
+    "enterprise_annual": 300,
+    "lifetime": 300,
+    # Legacy
+    "trial": 2,
+    "monthly": 2,
+    "quarterly": 2,
+    "yearly": 2,
 }
 
 SCHEMA_SQL = """
@@ -35,7 +64,10 @@ CREATE TABLE IF NOT EXISTS licenses (
     code_hash TEXT NOT NULL UNIQUE,
     code_last4 VARCHAR(8) NOT NULL,
     customer_label TEXT NOT NULL DEFAULT '',
-    plan VARCHAR(32) NOT NULL CHECK (plan IN ('trial', 'monthly', 'quarterly', 'yearly', 'lifetime')),
+    plan VARCHAR(32) NOT NULL CHECK (plan IN (
+        'starter_monthly', 'plus_monthly', 'business_monthly', 'enterprise_annual', 'lifetime',
+        'trial', 'monthly', 'quarterly', 'yearly'
+    )),
     duration_days INTEGER,
     max_devices INTEGER NOT NULL DEFAULT 2 CHECK (max_devices >= 1),
     status VARCHAR(16) NOT NULL DEFAULT 'unused' CHECK (status IN ('unused', 'active', 'revoked')),
@@ -45,6 +77,14 @@ CREATE TABLE IF NOT EXISTS licenses (
     payment_ref TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT ''
 );
+
+-- Migration idempotente pour bases Neon existantes (sans perte de données ni blocage des licences legacy)
+ALTER TABLE licenses DROP CONSTRAINT IF EXISTS licenses_plan_check;
+ALTER TABLE licenses ADD CONSTRAINT licenses_plan_check
+    CHECK (plan IN (
+        'starter_monthly', 'plus_monthly', 'business_monthly', 'enterprise_annual', 'lifetime',
+        'trial', 'monthly', 'quarterly', 'yearly'
+    ));
 
 CREATE TABLE IF NOT EXISTS license_devices (
     id SERIAL PRIMARY KEY,
@@ -127,17 +167,18 @@ def serialize_device(row: dict[str, Any]) -> dict[str, Any]:
 
 def serialize_license(row: dict[str, Any], devices: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
     now = _utcnow()
+    plan = str(row.get("plan") or "starter_monthly")
     status = str(row.get("status") or "unused")
-    expires_at = row.get("expires_at")
-    expired = status != "revoked" and _is_expired(expires_at, now)
+    expires_at = None if plan == "lifetime" else row.get("expires_at")
+    expired = (plan != "lifetime") and (status != "revoked") and _is_expired(expires_at, now)
     effective_status = "expired" if expired else status
     dev_list = [serialize_device(d) for d in (devices or [])]
     return {
         "id": int(row["id"]),
         "code_last4": str(row.get("code_last4") or ""),
         "customer_label": str(row.get("customer_label") or ""),
-        "plan": str(row.get("plan") or "monthly"),
-        "duration_days": int(row["duration_days"]) if row.get("duration_days") is not None else None,
+        "plan": plan,
+        "duration_days": None if plan == "lifetime" else (int(row["duration_days"]) if row.get("duration_days") is not None else None),
         "max_devices": int(row.get("max_devices") or 2),
         "status": status,
         "effective_status": effective_status,
@@ -287,7 +328,7 @@ class PostgresLicenseStore:
                         raise LicenseError("invalid_code", "Clé de licence invalide.", 404)
                     if lic["status"] == "revoked":
                         raise LicenseError("license_revoked", "Cette licence a été révoquée.", 403)
-                    if _is_expired(lic["expires_at"], now):
+                    if lic["plan"] != "lifetime" and _is_expired(lic["expires_at"], now):
                         raise LicenseError("license_expired", "Cette licence a expiré.", 403)
 
                     cur.execute(
@@ -314,7 +355,7 @@ class PostgresLicenseStore:
                     expires_at = lic["expires_at"]
                     if lic["status"] == "unused" or activated_at is None:
                         activated_at = now
-                        dur = lic["duration_days"]
+                        dur = None if lic["plan"] == "lifetime" else lic["duration_days"]
                         expires_at = (now + dt.timedelta(days=int(dur))) if dur is not None else None
                         cur.execute(
                             """
@@ -374,7 +415,7 @@ class PostgresLicenseStore:
                         raise LicenseError("license_revoked", "Cette licence a été révoquée.", 403)
                     if lic["status"] != "active":
                         raise LicenseError("license_not_active", "Cette licence n'est pas active.", 403)
-                    if _is_expired(lic["expires_at"], now):
+                    if lic["plan"] != "lifetime" and _is_expired(lic["expires_at"], now):
                         raise LicenseError("license_expired", "Cette licence a expiré.", 403)
 
                     cur.execute(
@@ -499,7 +540,7 @@ class PostgresLicenseStore:
                     lic = cur.fetchone()
                     if not lic:
                         raise LicenseError("license_not_found", "Licence introuvable.", 404)
-                    if lic["plan"] == "lifetime" and lic["expires_at"] is None:
+                    if lic["plan"] == "lifetime":
                         new_exp = None
                         new_dur = None
                     elif lic["status"] == "unused" and lic["activated_at"] is None:
@@ -676,7 +717,7 @@ class InMemoryLicenseStore:
             lic = self._licenses[lid]
             if lic["status"] == "revoked":
                 raise LicenseError("license_revoked", "Cette licence a été révoquée.", 403)
-            if _is_expired(lic["expires_at"], now):
+            if lic["plan"] != "lifetime" and _is_expired(lic["expires_at"], now):
                 raise LicenseError("license_expired", "Cette licence a expiré.", 403)
             devs = self._devices[lid]
             existing = next((d for d in devs if d["device_id"] == device_id), None)
@@ -694,7 +735,7 @@ class InMemoryLicenseStore:
             if lic["status"] == "unused" or lic["activated_at"] is None:
                 lic["status"] = "active"
                 lic["activated_at"] = now
-                dur = lic["duration_days"]
+                dur = None if lic["plan"] == "lifetime" else lic["duration_days"]
                 lic["expires_at"] = (now + dt.timedelta(days=int(dur))) if dur is not None else None
             if existing is not None:
                 existing["device_name"] = device_name or existing["device_name"]
@@ -725,7 +766,7 @@ class InMemoryLicenseStore:
                 raise LicenseError("license_revoked", "Cette licence a été révoquée.", 403)
             if lic["status"] != "active":
                 raise LicenseError("license_not_active", "Cette licence n'est pas active.", 403)
-            if _is_expired(lic["expires_at"], now):
+            if lic["plan"] != "lifetime" and _is_expired(lic["expires_at"], now):
                 raise LicenseError("license_expired", "Cette licence a expiré.", 403)
             devs = self._devices[lic["id"]]
             existing = next((d for d in devs if d["device_id"] == device_id), None)
@@ -792,8 +833,9 @@ class InMemoryLicenseStore:
             lic = self._licenses.get(int(license_id))
             if not lic:
                 raise LicenseError("license_not_found", "Licence introuvable.", 404)
-            if lic["plan"] == "lifetime" and lic["expires_at"] is None:
-                pass
+            if lic["plan"] == "lifetime":
+                lic["expires_at"] = None
+                lic["duration_days"] = None
             elif lic["status"] == "unused" and lic["activated_at"] is None:
                 lic["duration_days"] = int(lic["duration_days"] or 0) + add_days
             else:

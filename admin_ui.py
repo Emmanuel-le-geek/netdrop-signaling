@@ -155,11 +155,11 @@ ADMIN_HTML = r"""<!DOCTYPE html>
           <div>
             <label for="c-plan">Offre / Plan</label>
             <select id="c-plan">
-              <option value="trial">Essai 7 jours</option>
-              <option value="monthly" selected>Mensuel (30 j)</option>
-              <option value="quarterly">Trimestriel (90 j)</option>
-              <option value="yearly">Annuel (365 j)</option>
-              <option value="lifetime">À vie</option>
+              <option value="starter_monthly" selected>Essentiel — 1 000 FCFA / 30 j (2 app.)</option>
+              <option value="plus_monthly">Plus — 2 000 FCFA / 30 j (5 app.)</option>
+              <option value="business_monthly">Business — 10 000 FCFA / 30 j (90 app.)</option>
+              <option value="enterprise_annual">Entreprise Annuel — 40 000 FCFA / 365 j (300 app.)</option>
+              <option value="lifetime">À vie — 100 000 FCFA / Illimité (300 app.)</option>
             </select>
           </div>
           <div>
@@ -168,7 +168,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
           </div>
           <div>
             <label for="c-maxdev">Appareils max</label>
-            <input id="c-maxdev" type="number" min="1" max="10" value="2" />
+            <input id="c-maxdev" type="number" min="1" max="1000" value="2" />
           </div>
           <div>
             <label for="c-payref">Réf. paiement (optionnel)</label>
@@ -210,8 +210,39 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 (function() {
   "use strict";
   const KEY_SLOT = "netdrop_admin_api_key";
+  const PLAN_DEFAULT_DEVICES = {
+    starter_monthly: 2,
+    plus_monthly: 5,
+    business_monthly: 90,
+    enterprise_annual: 300,
+    lifetime: 300,
+    trial: 2,
+    monthly: 2,
+    quarterly: 2,
+    yearly: 2
+  };
+  const PLAN_LABELS = {
+    starter_monthly: "Essentiel",
+    plus_monthly: "Plus",
+    business_monthly: "Business",
+    enterprise_annual: "Entreprise Annuel",
+    lifetime: "À vie",
+    trial: "Essai 7 j (legacy)",
+    monthly: "Mensuel (legacy)",
+    quarterly: "Trimestriel (legacy)",
+    yearly: "Annuel (legacy)"
+  };
   const el = (id) => document.getElementById(id);
   let toastTimer = null;
+
+  function syncDefaultMaxDevices() {
+    const plan = el("c-plan").value;
+    if (Object.prototype.hasOwnProperty.call(PLAN_DEFAULT_DEVICES, plan)) {
+      el("c-maxdev").value = String(PLAN_DEFAULT_DEVICES[plan]);
+    }
+  }
+  el("c-plan").addEventListener("change", syncDefaultMaxDevices);
+  syncDefaultMaxDevices();
 
   function toast(msg, isErr) {
     const t = el("toast");
@@ -281,9 +312,15 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       }
       wrap.innerHTML = list.map((l) => {
         const stEff = l.effective_status || l.status;
+        const planLabel = PLAN_LABELS[l.plan] || l.plan;
+        const isLifetime = l.plan === "lifetime";
         const devs = (l.devices || []).map((d) =>
           '<span class="chip">' + esc(d.platform) + ' • ' + esc(d.device_name || d.device_id) + '</span>'
         ).join("");
+        const extendBtns = isLifetime
+          ? (stEff === "revoked" ? `<button class="ok sm" data-act="extend" data-days="30" data-id="${l.id}" type="button">Réactiver</button>` : "")
+          : `<button class="secondary sm" data-act="extend" data-days="30" data-id="${l.id}" type="button">+30 j</button>
+             <button class="secondary sm" data-act="extend" data-days="365" data-id="${l.id}" type="button">+365 j</button>`;
         return `
           <div class="lic-item">
             <div class="lic-top">
@@ -294,15 +331,15 @@ ADMIN_HTML = r"""<!DOCTYPE html>
               <span class="badge b-${esc(stEff)}">${esc(stEff)}</span>
             </div>
             <div class="lic-meta">
-              <span>Plan : <strong>${esc(l.plan)}</strong></span>
+              <span>Plan : <strong>${esc(planLabel)}</strong></span>
               <span>Appareils : <strong>${l.devices_used}/${l.max_devices}</strong></span>
               <span>Activée : ${fmtDate(l.activated_at)}</span>
-              <span>Expire : ${l.plan === "lifetime" && !l.expires_at ? "À vie" : fmtDate(l.expires_at)}</span>
+              <span>Expire : ${isLifetime ? "À vie (illimité)" : fmtDate(l.expires_at)}</span>
               ${l.payment_ref ? `<span>Réf : ${esc(l.payment_ref)}</span>` : ""}
             </div>
             ${devs ? `<div class="dev-chips">${devs}</div>` : ""}
             <div class="row">
-              <button class="secondary sm" data-act="extend" data-id="${l.id}" type="button">+30 jours</button>
+              ${extendBtns}
               <button class="secondary sm" data-act="reset" data-id="${l.id}" type="button">Réinitialiser appareils</button>
               ${stEff !== "revoked" ? `<button class="danger sm" data-act="revoke" data-id="${l.id}" type="button">Révoquer</button>` : ""}
             </div>
@@ -387,11 +424,12 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     const act = btn.dataset.act;
     try {
       if (act === "extend") {
-        const raw = prompt("Nombre de jours à ajouter :", "30");
+        const defaultDays = String(btn.dataset.days || "30");
+        const raw = prompt("Nombre de jours à ajouter :", defaultDays);
         if (!raw) return;
-        const days = Math.max(1, parseInt(raw, 10) || 30);
+        const days = Math.max(1, parseInt(raw, 10) || Number(defaultDays));
         await api("/api/admin/licenses/" + id + "/extend", { method: "POST", body: JSON.stringify({ days }) });
-        toast("Licence prolongée de " + days + " j !");
+        toast("Licence mise à jour (+" + days + " j) !");
       } else if (act === "reset") {
         if (!confirm("Libérer tous les appareils liés à la licence #" + id + " ?")) return;
         await api("/api/admin/licenses/" + id + "/reset-devices", { method: "POST", body: "{}" });
