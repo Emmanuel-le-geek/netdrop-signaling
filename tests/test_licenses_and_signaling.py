@@ -106,15 +106,15 @@ async def test_full_suite() -> None:
                 assert offers_by_plan["starter_monthly"]["price"] == 1000 and offers_by_plan["starter_monthly"]["max_devices"] == 2
                 assert offers_by_plan["plus_monthly"]["price"] == 2000 and offers_by_plan["plus_monthly"]["max_devices"] == 5
                 assert offers_by_plan["business_monthly"]["price"] == 10000 and offers_by_plan["business_monthly"]["max_devices"] == 90
-                assert offers_by_plan["enterprise_annual"]["price"] == 40000 and offers_by_plan["enterprise_annual"]["duration_days"] == 365 and offers_by_plan["enterprise_annual"]["max_devices"] == 300
-                assert offers_by_plan["lifetime"]["price"] == 100000 and offers_by_plan["lifetime"]["duration_days"] is None and offers_by_plan["lifetime"]["max_devices"] == 300
+                assert offers_by_plan["enterprise_annual"]["price"] == 90000 and offers_by_plan["enterprise_annual"]["duration_days"] == 365 and offers_by_plan["enterprise_annual"]["max_devices"] == 300
+                assert offers_by_plan["lifetime"]["price"] == 180000 and offers_by_plan["lifetime"]["duration_days"] is None and offers_by_plan["lifetime"]["max_devices"] == 300
 
             async with http_sess.get(f"{base_http}/admin") as r:
                 assert r.status == 200
                 html = await r.text()
                 assert "sessionStorage" in html and "localStorage" not in html and "NetDrop Admin" in html
                 assert "PLAN_DEFAULT_DEVICES" in html and "starter_monthly" in html and "enterprise_annual" in html
-                assert "1 000 FCFA" in html and "100 000 FCFA" in html and "+365 j" in html
+                assert "1 000 FCFA" in html and "90 000 FCFA" in html and "180 000 FCFA" in html and "+365 j" in html
             print("  OK -> /healthz, /api/license/config (5 offres FCFA, trial_days=7, free_limits, payment_methods) et /admin OK")
 
             # [3] Non-régression WebSocket P2P complète

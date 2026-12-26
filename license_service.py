@@ -59,7 +59,7 @@ DEFAULT_OFFERS: list[dict[str, Any]] = [
     {
         "plan": "enterprise_annual",
         "label": "Entreprise Annuel",
-        "price": 40000,
+        "price": 90000,
         "currency": "FCFA",
         "duration_days": 365,
         "max_devices": 300,
@@ -67,7 +67,7 @@ DEFAULT_OFFERS: list[dict[str, Any]] = [
     {
         "plan": "lifetime",
         "label": "À vie",
-        "price": 100000,
+        "price": 180000,
         "currency": "FCFA",
         "duration_days": None,
         "max_devices": 300,

@@ -158,8 +158,8 @@ ADMIN_HTML = r"""<!DOCTYPE html>
               <option value="starter_monthly" selected>Essentiel — 1 000 FCFA / 30 j (2 app.)</option>
               <option value="plus_monthly">Plus — 2 000 FCFA / 30 j (5 app.)</option>
               <option value="business_monthly">Business — 10 000 FCFA / 30 j (90 app.)</option>
-              <option value="enterprise_annual">Entreprise Annuel — 40 000 FCFA / 365 j (300 app.)</option>
-              <option value="lifetime">À vie — 100 000 FCFA / Illimité (300 app.)</option>
+              <option value="enterprise_annual">Entreprise Annuel — 90 000 FCFA / 365 j (300 app.)</option>
+              <option value="lifetime">À vie — 180 000 FCFA / Illimité (300 app.)</option>
             </select>
           </div>
           <div>
