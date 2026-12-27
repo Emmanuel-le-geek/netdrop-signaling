@@ -43,8 +43,10 @@ TRAFFIC_SEGMENT_COLORS: dict[str, str] = {
 }
 
 ORBIS_ROUTING_BASE = "https://api.tomtom.com/maps/orbis/routing/calculateRoute"
-ORBIS_INCIDENTS_URL = "https://api.tomtom.com/maps/orbis/traffic/incidents/details"
+ORBIS_INCIDENTS_URL = "https://api.tomtom.com/maps/orbis/traffic/incidentDetails"
 LEGACY_INCIDENTS_URL = "https://api.tomtom.com/traffic/services/5/incidentDetails"
+LEGACY_ROUTING_BASE = "https://api.tomtom.com/routing/1/calculateRoute"
+INCIDENTS_FIELDS = "{incidents{type,geometry{type,coordinates},properties{id,iconCategory,magnitudeOfDelay,delay,from,to,events{description,code}}}}"
 ORBIS_TILE_URL = "https://api.tomtom.com/maps/orbis/traffic/flow/raster/tile"
 LEGACY_TILE_URL = "https://api.tomtom.com/traffic/map/4/tile/flow/relative0-dark"
 
@@ -482,25 +484,57 @@ class TrafficService:
         if cached is not None:
             return web.json_response({**cached, "cached": True})
 
-        params = {
+        orbis_params = {
             "apiVersion": "2",
             "traffic": "live",
             "sectionType": "traffic",
             "routeType": "efficient",
             "travelMode": "car",
+            "maxAlternatives": str(max_alts),
+            "key": self._tomtom_api_key,
+        }
+        legacy_params = {
+            "traffic": "true",
+            "sectionType": "traffic",
+            "routeType": "fastest",
+            "travelMode": "car",
             "instructionsType": "text",
             "language": "fr-FR",
+            "computeTravelTimeFor": "all",
             "maxAlternatives": str(max_alts),
             "key": self._tomtom_api_key,
         }
         if heading is not None:
-            params["vehicleHeading"] = str(int(round(heading)))
+            hdg_str = str(int(round(heading)))
+            orbis_params["vehicleHeading"] = hdg_str
+            legacy_params["vehicleHeading"] = hdg_str
 
-        url = f"{ORBIS_ROUTING_BASE}/{orig_lat:.6f},{orig_lng:.6f}:{dest_lat:.6f},{dest_lng:.6f}/json"
+        coords_path = f"{orig_lat:.6f},{orig_lng:.6f}:{dest_lat:.6f},{dest_lng:.6f}/json"
+        orbis_url = f"{ORBIS_ROUTING_BASE}/{coords_path}"
+        legacy_url = f"{LEGACY_ROUTING_BASE}/{coords_path}"
+        provider_used = "tomtom_orbis"
         try:
             session = await self._get_http()
-            async with session.get(url, params=params) as resp:
-                if resp.status != 200:
+            async with session.get(orbis_url, params=orbis_params) as resp:
+                if resp.status in (400, 404):
+                    text_orbis = _sanitize_secret(await resp.text(), self._tomtom_api_key)
+                    logger.warning("TomTom Orbis route HTTP %s: %s — fallback Routing v1", resp.status, text_orbis[:200])
+                    async with session.get(legacy_url, params=legacy_params) as fb:
+                        if fb.status != 200:
+                            text = _sanitize_secret(await fb.text(), self._tomtom_api_key)
+                            logger.warning("TomTom Routing v1 HTTP %s: %s", fb.status, text[:240])
+                            return web.json_response(
+                                {
+                                    "ok": False,
+                                    "available": True,
+                                    "error": "upstream_error",
+                                    "message": f"Erreur du service trafic (HTTP {fb.status}).",
+                                },
+                                status=502,
+                            )
+                        raw = await fb.json()
+                        provider_used = "tomtom_v1"
+                elif resp.status != 200:
                     text = _sanitize_secret(await resp.text(), self._tomtom_api_key)
                     logger.warning("TomTom route HTTP %s: %s", resp.status, text[:240])
                     return web.json_response(
@@ -512,7 +546,8 @@ class TrafficService:
                         },
                         status=502,
                     )
-                raw = await resp.json()
+                else:
+                    raw = await resp.json()
         except Exception as exc:
             logger.warning("TomTom route exception: %s", _sanitize_secret(str(exc), self._tomtom_api_key))
             return web.json_response(
@@ -524,7 +559,7 @@ class TrafficService:
         payload = {
             "ok": True,
             "available": True,
-            "provider": "tomtom_orbis",
+            "provider": provider_used,
             "cached": False,
             "routes": routes,
         }
@@ -557,35 +592,41 @@ class TrafficService:
         orbis_params = {
             "apiVersion": "2",
             "bbox": bbox_str,
-            "language": "fr-FR",
-            "timeValidity": "present",
-            "key": self._tomtom_api_key,
-        }
-        legacy_params = {
-            "bbox": bbox_str,
+            "fields": INCIDENTS_FIELDS,
             "language": "fr-FR",
             "timeValidityFilter": "present",
             "key": self._tomtom_api_key,
         }
+        legacy_params = {
+            "bbox": bbox_str,
+            "fields": INCIDENTS_FIELDS,
+            "language": "fr-FR",
+            "timeValidityFilter": "present",
+            "key": self._tomtom_api_key,
+        }
+        provider_used = "tomtom_orbis"
 
         try:
             session = await self._get_http()
             async with session.get(ORBIS_INCIDENTS_URL, params=orbis_params) as resp:
-                if resp.status == 404:
+                if resp.status in (400, 404):
+                    text_orbis = _sanitize_secret(await resp.text(), self._tomtom_api_key)
+                    logger.warning("TomTom Orbis incidents HTTP %s: %s — fallback v5", resp.status, text_orbis[:200])
                     async with session.get(LEGACY_INCIDENTS_URL, params=legacy_params) as fallback:
                         if fallback.status != 200:
                             text = _sanitize_secret(await fallback.text(), self._tomtom_api_key)
                             logger.warning("TomTom incidents fallback HTTP %s: %s", fallback.status, text[:200])
                             return web.json_response(
-                                {"ok": False, "available": True, "error": "upstream_error", "message": "Erreur incidents trafic."},
+                                {"ok": False, "available": True, "error": "upstream_error", "message": f"Erreur incidents trafic (HTTP {fallback.status})."},
                                 status=502,
                             )
                         raw = await fallback.json()
+                        provider_used = "tomtom_v5"
                 elif resp.status != 200:
                     text = _sanitize_secret(await resp.text(), self._tomtom_api_key)
                     logger.warning("TomTom incidents HTTP %s: %s", resp.status, text[:200])
                     return web.json_response(
-                        {"ok": False, "available": True, "error": "upstream_error", "message": "Erreur incidents trafic."},
+                        {"ok": False, "available": True, "error": "upstream_error", "message": f"Erreur incidents trafic (HTTP {resp.status})."},
                         status=502,
                     )
                 else:
@@ -601,7 +642,7 @@ class TrafficService:
         payload = {
             "ok": True,
             "available": True,
-            "provider": "tomtom_orbis",
+            "provider": provider_used,
             "cached": False,
             "incidents": incidents,
         }

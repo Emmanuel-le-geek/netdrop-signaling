@@ -125,7 +125,7 @@ class _MockTomTomSession:
                 },
             )
 
-        if "maps/orbis/traffic/incidents/details" in url and self.force_incidents_404:
+        if "maps/orbis/traffic/incidentDetails" in url and self.force_incidents_404:
             return _FakeResp(404, text_data="Not Found")
 
         if "incident" in url:
