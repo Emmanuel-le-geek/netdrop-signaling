@@ -25,6 +25,8 @@ from aiohttp import WSMsgType, web
 from admin_ui import ADMIN_HTML
 from license_db import PostgresLicenseStore
 from license_service import LicenseService, register_license_routes
+from traffic_db import PostgresTrafficStore
+from traffic_service import TrafficService, register_traffic_routes
 
 logger = logging.getLogger("netdrop.signaling")
 
@@ -54,7 +56,7 @@ async def _cors_middleware(request: web.Request, handler: Any) -> web.StreamResp
     if request.path.startswith("/api/"):
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Signature, X-SingPay-Signature, X-SingPay-Secret"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Signature, X-SingPay-Signature, X-SingPay-Secret, X-NetDrop-Token, X-Device-Id"
     return resp
 
 
@@ -70,6 +72,10 @@ class SignalingServer:
         admin_api_key: Optional[str] = None,
         database_url: Optional[str] = None,
         rate_limit_per_min: Optional[int] = None,
+        traffic_store: Optional[Any] = None,
+        tomtom_api_key: Optional[str] = None,
+        traffic_http_client: Optional[Any] = None,
+        traffic_require_pro_token: Optional[bool] = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -90,6 +96,16 @@ class SignalingServer:
             admin_api_key=admin_api_key,
             rate_limit_per_min=rate_limit_per_min,
         )
+        if traffic_store is None and eff_db_url:
+            traffic_store = PostgresTrafficStore(eff_db_url)
+        self.traffic_store = traffic_store
+        self.traffic_service = TrafficService(
+            store=self.traffic_store,
+            license_service=self.license_service,
+            tomtom_api_key=tomtom_api_key,
+            http_client=traffic_http_client,
+            require_pro_token=traffic_require_pro_token,
+        )
 
     @property
     def bound_port(self) -> int:
@@ -107,6 +123,7 @@ class SignalingServer:
         app.router.add_get("/healthz", self._handle_health)
         app.router.add_get("/health", self._handle_health)
         register_license_routes(app, self.license_service, ADMIN_HTML)
+        register_traffic_routes(app, self.traffic_service)
         return app
 
     async def start(self) -> None:
@@ -118,6 +135,14 @@ class SignalingServer:
                 logger.error("Initialisation schéma PostgreSQL échouée (la signalisation P2P reste active) : %s", exc)
         else:
             logger.warning("DATABASE_URL absent — API licences désactivée (503), signalisation P2P active.")
+
+        if self.traffic_store is not None:
+            try:
+                await self.traffic_store.init_schema()
+            except Exception as exc:
+                logger.error("Initialisation schéma PostgreSQL trafic échouée : %s", exc)
+        else:
+            logger.warning("DATABASE_URL absent — signalements communautaires désactivés (503).")
 
         self._app = self._build_app()
         self._runner = web.AppRunner(self._app, access_log=None)
@@ -140,6 +165,7 @@ class SignalingServer:
             except Exception:
                 pass
         self._clients.clear()
+        await self.traffic_service.close()
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
@@ -159,6 +185,8 @@ class SignalingServer:
                 "service": "netdrop-signaling",
                 "clients": len(self._clients),
                 "license_db": self.license_store is not None,
+                "traffic_db": self.traffic_store is not None,
+                "traffic_enabled": self.traffic_service.has_tomtom_key,
             }
         )
 
