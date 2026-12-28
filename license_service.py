@@ -24,37 +24,70 @@ from license_crypto import (
     sign_license_token,
     verify_license_token,
 )
-from license_db import PLAN_DEFAULT_MAX_DEVICES, PLAN_DURATION_DAYS, VALID_PLANS, LicenseError
+from license_db import (
+    PLAN_DEFAULT_MAX_DEVICES,
+    PLAN_DURATION_DAYS,
+    PLAN_TRAFFIC_POLICY,
+    VALID_PLANS,
+    LicenseError,
+)
 
 logger = logging.getLogger("netdrop.license.service")
 
 PUBLIC_CURRENCY = "FCFA"
 PUBLIC_TRIAL_DAYS = 7
+EUR_XAF_RATE = 655.957
 
 DEFAULT_OFFERS: list[dict[str, Any]] = [
     {
         "plan": "starter_monthly",
         "label": "Essentiel",
         "price": 1000,
+        "annual_price": 10000,
         "currency": "FCFA",
         "duration_days": 30,
-        "max_devices": 2,
+        "max_devices": 1,
+        "live_traffic_enabled": False,
+        "daily_traffic_route_quota": 2,
+        "extra_device_price": 750,
+        "extra_device_period": "mois",
+        "device_note": "1 appareil (PC ou téléphone)",
+        "extra_device_note": "+750 FCFA/mois par appareil supplémentaire",
+        "highlighted": False,
+        "badge": "",
     },
     {
         "plan": "plus_monthly",
         "label": "Plus",
         "price": 2000,
+        "regular_price": 2500,
+        "annual_price": 25000,
         "currency": "FCFA",
         "duration_days": 30,
-        "max_devices": 5,
+        "max_devices": 2,
+        "live_traffic_enabled": True,
+        "daily_traffic_route_quota": 30,
+        "device_note": "2 appareils (ex. 1 PC + 1 téléphone)",
+        "traffic_note": "Trafic GPS en direct actif sur 1 téléphone à la fois",
+        "highlighted": True,
+        "badge": "Populaire",
     },
     {
         "plan": "business_monthly",
-        "label": "Business",
+        "label": "Bureau / Cyber",
         "price": 10000,
+        "annual_price": 90000,
         "currency": "FCFA",
         "duration_days": 30,
-        "max_devices": 90,
+        "max_devices": 15,
+        "live_traffic_enabled": False,
+        "daily_traffic_route_quota": 0,
+        "extra_device_price": 500,
+        "extra_device_period": "mois",
+        "device_note": "Jusqu'à 15 postes",
+        "extra_device_note": "+500 FCFA/mois par poste supplémentaire",
+        "highlighted": False,
+        "badge": "",
     },
     {
         "plan": "enterprise_annual",
@@ -62,39 +95,70 @@ DEFAULT_OFFERS: list[dict[str, Any]] = [
         "price": 90000,
         "currency": "FCFA",
         "duration_days": 365,
-        "max_devices": 300,
+        "max_devices": 15,
+        "live_traffic_enabled": False,
+        "daily_traffic_route_quota": 0,
+        "extra_device_price": 5000,
+        "extra_device_period": "an",
+        "device_note": "15 postes inclus",
+        "extra_device_note": "+5 000 FCFA/an par poste supplémentaire",
+        "highlighted": True,
+        "badge": "Meilleure valeur",
     },
     {
-        "plan": "lifetime",
-        "label": "À vie",
-        "price": 180000,
+        "plan": "fleet_monthly",
+        "label": "Flotte",
+        "price": 1500,
         "currency": "FCFA",
-        "duration_days": None,
-        "max_devices": 300,
+        "duration_days": 30,
+        "max_devices": 1,
+        "live_traffic_enabled": True,
+        "daily_traffic_route_quota": 50,
+        "min_vehicles": 5,
+        "device_note": "1 appareil par véhicule (dès 5 véhicules)",
+        "traffic_note": "Trafic GPS en direct inclus (50 trajets/j)",
+        "highlighted": False,
+        "badge": "",
     },
 ]
 
 DEFAULT_FREE_LIMITS: dict[str, Any] = {
+    "max_devices": 1,
+    "max_paired_devices": 1,
     "p2p_transfers_per_day": 5,
     "p2p_max_file_mb": 500,
     "video_downloads_per_day": 3,
     "video_max_height": 720,
     "video_max_concurrent": 1,
     "browser_unlimited": True,
+    "live_traffic_enabled": False,
+    "daily_traffic_route_quota": 0,
 }
 
 PLAN_LABELS_FR: dict[str, str] = {
     "starter_monthly": "Essentiel",
+    "starter_annual": "Essentiel Annuel",
     "plus_monthly": "Plus",
-    "business_monthly": "Business",
+    "plus_annual": "Plus Annuel",
+    "business_monthly": "Bureau / Cyber",
     "enterprise_annual": "Entreprise Annuel",
-    "lifetime": "À vie",
+    "fleet_monthly": "Flotte",
     # Plans legacy conservés pour compatibilité avec les anciennes entrées DB
+    "lifetime": "À vie",
     "trial": "Essai 7 jours",
     "monthly": "Mensuel (legacy)",
     "quarterly": "Trimestriel (legacy)",
     "yearly": "Annuel (legacy)",
 }
+
+
+def _normalize_whatsapp_digits(raw: str) -> str:
+    digits = "".join(ch for ch in str(raw or "") if ch.isdigit())
+    if digits.startswith("00"):
+        digits = digits[2:]
+    if len(digits) in (8, 9) and digits.startswith("0"):
+        digits = "241" + digits[1:]
+    return digits
 
 
 class IpRateLimiter:
@@ -183,15 +247,19 @@ def _safe_json_env(env_name: str, default: Any) -> Any:
 
 def _build_token_payload(lic: dict[str, Any], device_id: str) -> dict[str, Any]:
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    plan = str(lic.get("plan") or "monthly")
+    policy = PLAN_TRAFFIC_POLICY.get(plan, PLAN_TRAFFIC_POLICY["free"])
     return {
         "license_id": int(lic["id"]),
         "code_last4": str(lic.get("code_last4") or ""),
-        "plan": str(lic.get("plan") or "monthly"),
+        "plan": plan,
         "device_id": str(device_id),
         "expires_at": lic.get("expires_at"),
         "issued_at": now_iso,
-        "max_devices": int(lic.get("max_devices") or 2),
+        "max_devices": int(lic.get("max_devices") or 1),
         "devices_used": int(lic.get("devices_used") or 0),
+        "live_traffic_enabled": bool(policy["live_traffic_enabled"]),
+        "daily_traffic_route_quota": int(policy["daily_traffic_route_quota"]),
     }
 
 
@@ -292,16 +360,18 @@ class LicenseService:
     def get_public_config(self) -> dict[str, Any]:
         offers = _safe_json_env("LICENSE_OFFERS_JSON", DEFAULT_OFFERS)
         free_limits = _safe_json_env("LICENSE_FREE_LIMITS_JSON", DEFAULT_FREE_LIMITS)
-        wa_on = bool(self.support_whatsapp)
+        wa_digits = _normalize_whatsapp_digits(self.support_whatsapp)
+        wa_on = bool(wa_digits)
         sp_on = bool(self.singpay_secret)
         ls_on = bool(self.lemonsqueezy_secret)
         return {
             "ok": True,
             "currency": PUBLIC_CURRENCY,
+            "eur_xaf_rate": EUR_XAF_RATE,
             "trial_days": PUBLIC_TRIAL_DAYS,
             "offers": offers,
             "free_limits": free_limits,
-            "support_whatsapp": self.support_whatsapp,
+            "support_whatsapp": wa_digits,
             "payment_methods": {
                 "whatsapp": wa_on,
                 "singpay": sp_on,
@@ -424,6 +494,7 @@ class LicenseService:
         quantity: int = 1,
         customer_label: str = "",
         max_devices: Optional[int] = None,
+        extra_devices: int = 0,
         duration_days: Optional[int] = None,
         payment_ref: str = "",
         notes: str = "",
@@ -433,8 +504,12 @@ class LicenseService:
         if eff_plan not in VALID_PLANS:
             raise LicenseError("invalid_plan", f"Plan invalide ({eff_plan}).", 400)
         qty = max(1, min(50, int(quantity or 1)))
-        default_max_dev = PLAN_DEFAULT_MAX_DEVICES.get(eff_plan, 2)
-        max_dev = max(1, min(1000, int(max_devices if max_devices is not None else default_max_dev)))
+        default_max_dev = PLAN_DEFAULT_MAX_DEVICES.get(eff_plan, 1)
+        clean_extra = max(0, min(1000, int(extra_devices or 0)))
+        if max_devices is not None:
+            max_dev = max(1, min(1000, int(max_devices)))
+        else:
+            max_dev = max(1, min(1000, default_max_dev + clean_extra))
         if eff_plan == "lifetime":
             eff_days = None
         else:
@@ -453,6 +528,7 @@ class LicenseService:
                     "plan": eff_plan,
                     "duration_days": int(eff_days) if eff_days is not None else None,
                     "max_devices": max_dev,
+                    "extra_devices": clean_extra,
                     "payment_ref": str(payment_ref or "").strip()[:160],
                     "notes": str(notes or "").strip()[:500],
                 }
@@ -484,13 +560,18 @@ class LicenseService:
             plan = str(data.get("plan") or "starter_monthly").strip().lower()
             custom_days = data.get("duration_days")
             eff_days = int(custom_days) if custom_days not in (None, "") else None
-            raw_max_dev = data.get("max_devices")
+            raw_max_dev = data.get("max_devices_override")
+            if raw_max_dev in (None, ""):
+                raw_max_dev = data.get("max_devices")
             eff_max_dev = int(raw_max_dev) if raw_max_dev not in (None, "") else None
+            raw_extra = data.get("extra_devices")
+            eff_extra = max(0, int(raw_extra)) if raw_extra not in (None, "") else 0
             created = await self._issue_licenses(
                 plan=plan,
                 quantity=int(data.get("quantity") or data.get("count") or 1),
                 customer_label=str(data.get("customer_label") or ""),
                 max_devices=eff_max_dev,
+                extra_devices=eff_extra,
                 duration_days=eff_days,
                 payment_ref=str(data.get("payment_ref") or ""),
                 notes=str(data.get("notes") or ""),

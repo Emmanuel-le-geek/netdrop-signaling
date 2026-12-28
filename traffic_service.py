@@ -25,6 +25,7 @@ import aiohttp
 from aiohttp import web
 
 from license_crypto import verify_license_token
+from license_db import PLAN_TRAFFIC_POLICY
 from license_service import IpRateLimiter, extract_http_client_ip
 from traffic_db import TrafficStoreError
 
@@ -34,6 +35,7 @@ ROUTE_CACHE_TTL_S = 75.0
 INCIDENTS_CACHE_TTL_S = 120.0
 TILE_CACHE_TTL_S = 90.0
 TILE_CACHE_MAX_ENTRIES = 256
+TRAFFIC_LOCK_TTL_SECONDS = 600  # 10 minutes
 
 TRAFFIC_SEGMENT_COLORS: dict[str, str] = {
     "free": "#10B981",
@@ -330,6 +332,9 @@ class TrafficService:
         self._route_cache = TTLCache(max_entries=256, now_fn=now_fn)
         self._incidents_cache = TTLCache(max_entries=128, now_fn=now_fn)
         self._tile_cache = TTLCache(max_entries=TILE_CACHE_MAX_ENTRIES, now_fn=now_fn)
+        self._clock_now = now_fn or time.time
+        self._mem_usage_daily: dict[tuple[str, str], int] = {}
+        self._mem_traffic_locks: dict[int, tuple[str, float]] = {}
 
         # Rate limiters stricts pour préserver le quota gratuit TomTom et éviter le spam
         self._route_limiter_pro = IpRateLimiter(max_requests=20, window_seconds=60)
@@ -374,47 +379,47 @@ class TrafficService:
         limiter_pro: IpRateLimiter,
         limiter_ip: IpRateLimiter,
         enforce_pro_env: bool = False,
-    ) -> tuple[bool, Optional[web.Response]]:
+    ) -> tuple[Optional[dict[str, Any]], Optional[web.Response]]:
         token = self._extract_token(request)
         ip = extract_http_client_ip(request)
         device_hint = str(request.headers.get("X-Device-Id") or "").strip()[:64]
-        is_pro = False
+        token_payload: Optional[dict[str, Any]] = None
         rl_key = f"ip:{ip}"
 
         if token:
             pub_key = getattr(self.license_service, "_public_key", None) if self.license_service else None
             if pub_key is None:
-                return False, web.json_response(
+                return None, web.json_response(
                     {"ok": False, "error": "token_verification_unavailable", "message": "Vérification de jeton indisponible."},
                     status=503,
                 )
             try:
                 payload = verify_license_token(token, pub_key)
             except ValueError as exc:
-                return False, web.json_response(
+                return None, web.json_response(
                     {"ok": False, "error": "invalid_token", "message": str(exc)},
                     status=401,
                 )
             exp = _parse_iso_utc(payload.get("expires_at"))
             if exp is not None and exp <= dt.datetime.now(dt.timezone.utc):
-                return False, web.json_response(
+                return None, web.json_response(
                     {"ok": False, "error": "token_expired", "message": "Jeton NetDrop Pro expiré."},
                     status=401,
                 )
-            is_pro = True
+            token_payload = payload
             rl_key = f"pro:{payload.get('license_id')}:{payload.get('device_id') or ip}"
         elif enforce_pro_env and self.require_pro_token:
-            return False, web.json_response(
+            return None, web.json_response(
                 {"ok": False, "error": "pro_required", "message": "Un jeton NetDrop Pro valide est requis pour ce service."},
                 status=403,
             )
         elif device_hint:
             rl_key = f"ip:{ip}|dev:{device_hint}"
 
-        limiter = limiter_pro if is_pro else limiter_ip
+        limiter = limiter_pro if token_payload is not None else limiter_ip
         allowed, retry_after = limiter.allow(rl_key)
         if not allowed:
-            return False, web.json_response(
+            return None, web.json_response(
                 {
                     "ok": False,
                     "error": "rate_limited",
@@ -423,7 +428,83 @@ class TrafficService:
                 status=429,
                 headers={"Retry-After": str(retry_after)},
             )
-        return is_pro, None
+        return token_payload, None
+
+    @staticmethod
+    def _resolve_traffic_policy(token_payload: dict[str, Any]) -> tuple[bool, int]:
+        plan = str(token_payload.get("plan") or "free").strip().lower()
+        default_policy = PLAN_TRAFFIC_POLICY.get(plan, PLAN_TRAFFIC_POLICY["free"])
+        live_enabled = bool(
+            token_payload["live_traffic_enabled"]
+            if "live_traffic_enabled" in token_payload and token_payload["live_traffic_enabled"] is not None
+            else default_policy["live_traffic_enabled"]
+        )
+        quota_val = (
+            token_payload["daily_traffic_route_quota"]
+            if "daily_traffic_route_quota" in token_payload and token_payload["daily_traffic_route_quota"] is not None
+            else default_policy["daily_traffic_route_quota"]
+        )
+        try:
+            daily_quota = max(0, int(quota_val))
+        except (TypeError, ValueError):
+            daily_quota = int(default_policy["daily_traffic_route_quota"])
+        return live_enabled, daily_quota
+
+    async def _acquire_live_lock(self, license_id: int, device_id: str) -> Optional[web.Response]:
+        if license_id <= 0 or not device_id:
+            return None
+        if self.store is not None and hasattr(self.store, "acquire_traffic_lock"):
+            allowed, _holder = await self.store.acquire_traffic_lock(
+                license_id=license_id,
+                device_id=device_id,
+                ttl_seconds=TRAFFIC_LOCK_TTL_SECONDS,
+            )
+        else:
+            now_ts = float(self._clock_now())
+            existing = self._mem_traffic_locks.get(license_id)
+            if existing is not None and existing[1] > now_ts and existing[0] != device_id:
+                allowed = False
+            else:
+                self._mem_traffic_locks[license_id] = (device_id, now_ts + TRAFFIC_LOCK_TTL_SECONDS)
+                allowed = True
+        if not allowed:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "traffic_active_elsewhere",
+                    "message": "Le trafic en direct est déjà actif sur un autre appareil lié à votre compte.",
+                },
+                status=409,
+            )
+        return None
+
+    async def _consume_license_route_quota(self, license_id: int, daily_quota: int) -> Optional[web.Response]:
+        quota_key = f"lic:{license_id}"
+        if self.store is not None and hasattr(self.store, "consume_daily_route_quota"):
+            allowed, used, limit = await self.store.consume_daily_route_quota(quota_key, daily_quota)
+        else:
+            today = dt.datetime.now(dt.timezone.utc).date().isoformat()
+            mk = (today, quota_key)
+            used = int(self._mem_usage_daily.get(mk, 0))
+            limit = max(0, int(daily_quota))
+            if used >= limit:
+                allowed = False
+            else:
+                used += 1
+                self._mem_usage_daily[mk] = used
+                allowed = True
+        if not allowed:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "daily_traffic_quota_exceeded",
+                    "message": f"Quota journalier trafic atteint ({limit} trajets/jour partagés sur cette licence).",
+                    "quota_limit": limit,
+                    "quota_used": used,
+                },
+                status=429,
+            )
+        return None
 
     def _check_community_rate(self, request: web.Request, limiter: IpRateLimiter) -> Optional[web.Response]:
         ip = extract_http_client_ip(request)
@@ -439,11 +520,33 @@ class TrafficService:
         return None
 
     async def handle_route(self, request: web.Request) -> web.Response:
-        _, err_resp = self._check_access(
+        token_payload, err_resp = self._check_access(
             request, self._route_limiter_pro, self._route_limiter_ip, enforce_pro_env=True
         )
         if err_resp is not None:
             return err_resp
+
+        if token_payload is not None:
+            lic_id = int(token_payload.get("license_id") or 0)
+            dev_id = str(token_payload.get("device_id") or "").strip()
+            live_enabled, daily_quota = self._resolve_traffic_policy(token_payload)
+            if daily_quota <= 0:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": "live_traffic_not_included",
+                        "message": "Le trafic en direct n'est pas inclus dans votre formule.",
+                    },
+                    status=403,
+                )
+            if live_enabled:
+                lock_err = await self._acquire_live_lock(lic_id, dev_id)
+                if lock_err is not None:
+                    return lock_err
+            if lic_id > 0:
+                quota_err = await self._consume_license_route_quota(lic_id, daily_quota)
+                if quota_err is not None:
+                    return quota_err
 
         try:
             body = await request.json()
@@ -650,11 +753,28 @@ class TrafficService:
         return web.json_response(payload)
 
     async def handle_tile(self, request: web.Request) -> web.Response:
-        _, err_resp = self._check_access(
+        token_payload, err_resp = self._check_access(
             request, self._tile_limiter_pro, self._tile_limiter_ip, enforce_pro_env=True
         )
         if err_resp is not None:
             return err_resp
+
+        if token_payload is not None:
+            lic_id = int(token_payload.get("license_id") or 0)
+            dev_id = str(token_payload.get("device_id") or "").strip()
+            live_enabled, _ = self._resolve_traffic_policy(token_payload)
+            if not live_enabled:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": "live_traffic_not_included",
+                        "message": "Le trafic en direct n'est pas inclus dans votre formule.",
+                    },
+                    status=403,
+                )
+            lock_err = await self._acquire_live_lock(lic_id, dev_id)
+            if lock_err is not None:
+                return lock_err
 
         try:
             z = int(request.match_info["z"])

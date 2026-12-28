@@ -75,6 +75,21 @@ CREATE INDEX IF NOT EXISTS idx_traffic_speed_samples_recorded
 
 CREATE INDEX IF NOT EXISTS idx_traffic_speed_samples_cell
     ON traffic_speed_samples (geohash_or_cell, heading_bucket);
+
+CREATE TABLE IF NOT EXISTS traffic_usage_daily (
+    usage_date DATE NOT NULL,
+    quota_key TEXT NOT NULL,
+    route_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (usage_date, quota_key)
+);
+
+CREATE TABLE IF NOT EXISTS traffic_active_sessions (
+    license_id INTEGER PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    locked_until TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 """
 
 
@@ -409,6 +424,93 @@ class PostgresTrafficStore:
 
         return await asyncio.to_thread(_run)
 
+    async def consume_daily_route_quota(self, quota_key: str, limit: int) -> tuple[bool, int, int]:
+        eff_limit = max(0, int(limit))
+        if eff_limit <= 0:
+            return False, 0, 0
+        key = str(quota_key or "").strip()[:128]
+        if not key:
+            return False, 0, eff_limit
+
+        def _run() -> tuple[bool, int, int]:
+            today = _utc_now().date()
+            with self._connect() as conn:
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO traffic_usage_daily (usage_date, quota_key, route_count, updated_at)
+                            VALUES (%s, %s, 0, NOW())
+                            ON CONFLICT (usage_date, quota_key) DO NOTHING
+                            """,
+                            (today, key),
+                        )
+                        cur.execute(
+                            """
+                            SELECT route_count FROM traffic_usage_daily
+                            WHERE usage_date = %s AND quota_key = %s
+                            FOR UPDATE
+                            """,
+                            (today, key),
+                        )
+                        row = cur.fetchone() or {}
+                        used = int(row.get("route_count") or 0)
+                        if used >= eff_limit:
+                            return False, used, eff_limit
+                        cur.execute(
+                            """
+                            UPDATE traffic_usage_daily
+                            SET route_count = route_count + 1, updated_at = NOW()
+                            WHERE usage_date = %s AND quota_key = %s
+                            RETURNING route_count
+                            """,
+                            (today, key),
+                        )
+                        new_row = cur.fetchone() or {}
+                        return True, int(new_row.get("route_count") or (used + 1)), eff_limit
+
+        return await asyncio.to_thread(_run)
+
+    async def acquire_traffic_lock(
+        self, license_id: int, device_id: str, ttl_seconds: int = 600
+    ) -> tuple[bool, Optional[str]]:
+        lic_id = int(license_id)
+        dev_id = str(device_id or "").strip()[:128]
+        ttl = max(30, int(ttl_seconds))
+
+        def _run() -> tuple[bool, Optional[str]]:
+            now = _utc_now()
+            locked_until = now + dt.timedelta(seconds=ttl)
+            with self._connect() as conn:
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT device_id, locked_until FROM traffic_active_sessions WHERE license_id = %s FOR UPDATE",
+                            (lic_id,),
+                        )
+                        row = cur.fetchone()
+                        if row is not None:
+                            cur_dev = str(row.get("device_id") or "")
+                            exp = row.get("locked_until")
+                            if exp is not None and exp.tzinfo is None:
+                                exp = exp.replace(tzinfo=dt.timezone.utc)
+                            if exp is not None and exp > now and cur_dev != dev_id:
+                                return False, cur_dev
+                        cur.execute(
+                            """
+                            INSERT INTO traffic_active_sessions (license_id, device_id, locked_until, updated_at)
+                            VALUES (%s, %s, %s, %s)
+                            ON CONFLICT (license_id) DO UPDATE
+                            SET device_id = EXCLUDED.device_id,
+                                locked_until = EXCLUDED.locked_until,
+                                updated_at = EXCLUDED.updated_at
+                            """,
+                            (lic_id, dev_id, locked_until, now),
+                        )
+                        return True, dev_id
+
+        return await asyncio.to_thread(_run)
+
 
 class InMemoryTrafficStore:
     """Stockage mémoire déterministe pour tests unitaires uniquement (jamais en prod)."""
@@ -419,6 +521,8 @@ class InMemoryTrafficStore:
         self._next_id = 1
         self._reports: dict[int, dict[str, Any]] = {}
         self._speed_samples: list[dict[str, Any]] = []
+        self._usage_daily: dict[tuple[str, str], int] = {}
+        self._traffic_locks: dict[int, tuple[str, dt.datetime]] = {}
 
     async def init_schema(self) -> None:
         return None
@@ -558,3 +662,31 @@ class InMemoryTrafficStore:
                     }
                 )
         return {"reports": active_reports, "slow_cells": slow_cells}
+
+    async def consume_daily_route_quota(self, quota_key: str, limit: int) -> tuple[bool, int, int]:
+        eff_limit = max(0, int(limit))
+        if eff_limit <= 0:
+            return False, 0, 0
+        today_key = (self._now_fn().date().isoformat(), str(quota_key or "").strip()[:128])
+        with self._lock:
+            used = int(self._usage_daily.get(today_key, 0))
+            if used >= eff_limit:
+                return False, used, eff_limit
+            new_used = used + 1
+            self._usage_daily[today_key] = new_used
+            return True, new_used, eff_limit
+
+    async def acquire_traffic_lock(
+        self, license_id: int, device_id: str, ttl_seconds: int = 600
+    ) -> tuple[bool, Optional[str]]:
+        lic_id = int(license_id)
+        dev_id = str(device_id or "").strip()[:128]
+        now = self._now_fn()
+        with self._lock:
+            existing = self._traffic_locks.get(lic_id)
+            if existing is not None:
+                cur_dev, exp = existing
+                if exp > now and cur_dev != dev_id:
+                    return False, cur_dev
+            self._traffic_locks[lic_id] = (dev_id, now + dt.timedelta(seconds=max(30, int(ttl_seconds))))
+            return True, dev_id

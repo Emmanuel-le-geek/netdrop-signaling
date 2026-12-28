@@ -19,11 +19,14 @@ logger = logging.getLogger("netdrop.license.db")
 
 VALID_PLANS = frozenset({
     "starter_monthly",
+    "starter_annual",
     "plus_monthly",
+    "plus_annual",
     "business_monthly",
     "enterprise_annual",
-    "lifetime",
+    "fleet_monthly",
     # Plans legacy conservés pour compatibilité avec les licences déjà créées
+    "lifetime",
     "trial",
     "monthly",
     "quarterly",
@@ -32,13 +35,18 @@ VALID_PLANS = frozenset({
 VALID_PLATFORMS = frozenset({"windows", "macos", "android"})
 VALID_STATUSES = frozenset({"unused", "active", "revoked"})
 
+MAX_DEVICE_SWAPS_30D = 2
+
 PLAN_DURATION_DAYS: dict[str, Optional[int]] = {
     "starter_monthly": 30,
+    "starter_annual": 365,
     "plus_monthly": 30,
+    "plus_annual": 365,
     "business_monthly": 30,
     "enterprise_annual": 365,
-    "lifetime": None,
+    "fleet_monthly": 30,
     # Legacy
+    "lifetime": None,
     "trial": 7,
     "monthly": 30,
     "quarterly": 90,
@@ -46,16 +54,36 @@ PLAN_DURATION_DAYS: dict[str, Optional[int]] = {
 }
 
 PLAN_DEFAULT_MAX_DEVICES: dict[str, int] = {
-    "starter_monthly": 2,
-    "plus_monthly": 5,
-    "business_monthly": 90,
-    "enterprise_annual": 300,
-    "lifetime": 300,
-    # Legacy
-    "trial": 2,
+    "starter_monthly": 1,
+    "starter_annual": 1,
+    "plus_monthly": 2,
+    "plus_annual": 2,
+    "business_monthly": 15,
+    "enterprise_annual": 15,
+    "fleet_monthly": 1,
+    # Legacy (appliqué uniquement aux nouvelles émissions ; les anciennes lignes conservent leur max_devices stocké)
+    "lifetime": 15,
+    "trial": 1,
     "monthly": 2,
     "quarterly": 2,
     "yearly": 2,
+}
+
+PLAN_TRAFFIC_POLICY: dict[str, dict[str, Any]] = {
+    "free": {"live_traffic_enabled": False, "daily_traffic_route_quota": 0},
+    "starter_monthly": {"live_traffic_enabled": False, "daily_traffic_route_quota": 2},
+    "starter_annual": {"live_traffic_enabled": False, "daily_traffic_route_quota": 2},
+    "trial": {"live_traffic_enabled": True, "daily_traffic_route_quota": 30},
+    "plus_monthly": {"live_traffic_enabled": True, "daily_traffic_route_quota": 30},
+    "plus_annual": {"live_traffic_enabled": True, "daily_traffic_route_quota": 30},
+    "business_monthly": {"live_traffic_enabled": False, "daily_traffic_route_quota": 0},
+    "enterprise_annual": {"live_traffic_enabled": False, "daily_traffic_route_quota": 0},
+    "fleet_monthly": {"live_traffic_enabled": True, "daily_traffic_route_quota": 50},
+    # Legacy
+    "lifetime": {"live_traffic_enabled": True, "daily_traffic_route_quota": 30},
+    "monthly": {"live_traffic_enabled": True, "daily_traffic_route_quota": 30},
+    "quarterly": {"live_traffic_enabled": True, "daily_traffic_route_quota": 30},
+    "yearly": {"live_traffic_enabled": True, "daily_traffic_route_quota": 30},
 }
 
 SCHEMA_SQL = """
@@ -65,11 +93,13 @@ CREATE TABLE IF NOT EXISTS licenses (
     code_last4 VARCHAR(8) NOT NULL,
     customer_label TEXT NOT NULL DEFAULT '',
     plan VARCHAR(32) NOT NULL CHECK (plan IN (
-        'starter_monthly', 'plus_monthly', 'business_monthly', 'enterprise_annual', 'lifetime',
-        'trial', 'monthly', 'quarterly', 'yearly'
+        'starter_monthly', 'starter_annual', 'plus_monthly', 'plus_annual',
+        'business_monthly', 'enterprise_annual', 'fleet_monthly',
+        'lifetime', 'trial', 'monthly', 'quarterly', 'yearly'
     )),
     duration_days INTEGER,
-    max_devices INTEGER NOT NULL DEFAULT 2 CHECK (max_devices >= 1),
+    max_devices INTEGER NOT NULL DEFAULT 1 CHECK (max_devices >= 1),
+    extra_devices INTEGER NOT NULL DEFAULT 0 CHECK (extra_devices >= 0),
     status VARCHAR(16) NOT NULL DEFAULT 'unused' CHECK (status IN ('unused', 'active', 'revoked')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     activated_at TIMESTAMPTZ,
@@ -78,13 +108,15 @@ CREATE TABLE IF NOT EXISTS licenses (
     notes TEXT NOT NULL DEFAULT ''
 );
 
--- Migration idempotente pour bases Neon existantes (sans perte de données ni blocage des licences legacy)
+-- Migrations idempotentes pour bases Neon existantes (sans perte de données ni blocage des licences legacy)
 ALTER TABLE licenses DROP CONSTRAINT IF EXISTS licenses_plan_check;
 ALTER TABLE licenses ADD CONSTRAINT licenses_plan_check
     CHECK (plan IN (
-        'starter_monthly', 'plus_monthly', 'business_monthly', 'enterprise_annual', 'lifetime',
-        'trial', 'monthly', 'quarterly', 'yearly'
+        'starter_monthly', 'starter_annual', 'plus_monthly', 'plus_annual',
+        'business_monthly', 'enterprise_annual', 'fleet_monthly',
+        'lifetime', 'trial', 'monthly', 'quarterly', 'yearly'
     ));
+ALTER TABLE licenses ADD COLUMN IF NOT EXISTS extra_devices INTEGER NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS license_devices (
     id SERIAL PRIMARY KEY,
@@ -95,6 +127,13 @@ CREATE TABLE IF NOT EXISTS license_devices (
     first_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (license_id, device_id)
+);
+
+CREATE TABLE IF NOT EXISTS license_device_swaps (
+    id SERIAL PRIMARY KEY,
+    license_id INTEGER NOT NULL REFERENCES licenses(id) ON DELETE CASCADE,
+    device_id TEXT NOT NULL,
+    swapped_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS payment_events (
@@ -112,6 +151,7 @@ CREATE INDEX IF NOT EXISTS idx_licenses_status ON licenses(status);
 CREATE INDEX IF NOT EXISTS idx_licenses_last4 ON licenses(code_last4);
 CREATE INDEX IF NOT EXISTS idx_licenses_payment_ref ON licenses(payment_ref);
 CREATE INDEX IF NOT EXISTS idx_license_devices_license ON license_devices(license_id);
+CREATE INDEX IF NOT EXISTS idx_license_device_swaps_lic_date ON license_device_swaps(license_id, swapped_at);
 CREATE INDEX IF NOT EXISTS idx_payment_events_provider ON payment_events(provider);
 """
 
@@ -173,13 +213,17 @@ def serialize_license(row: dict[str, Any], devices: Optional[list[dict[str, Any]
     expired = (plan != "lifetime") and (status != "revoked") and _is_expired(expires_at, now)
     effective_status = "expired" if expired else status
     dev_list = [serialize_device(d) for d in (devices or [])]
+    policy = PLAN_TRAFFIC_POLICY.get(plan, PLAN_TRAFFIC_POLICY["free"])
     return {
         "id": int(row["id"]),
         "code_last4": str(row.get("code_last4") or ""),
         "customer_label": str(row.get("customer_label") or ""),
         "plan": plan,
         "duration_days": None if plan == "lifetime" else (int(row["duration_days"]) if row.get("duration_days") is not None else None),
-        "max_devices": int(row.get("max_devices") or 2),
+        "max_devices": int(row.get("max_devices") or 1),
+        "extra_devices": int(row.get("extra_devices") or 0),
+        "live_traffic_enabled": bool(policy["live_traffic_enabled"]),
+        "daily_traffic_route_quota": int(policy["daily_traffic_route_quota"]),
         "status": status,
         "effective_status": effective_status,
         "is_expired": expired,
@@ -248,9 +292,9 @@ class PostgresLicenseStore:
                             """
                             INSERT INTO licenses (
                                 code_hash, code_last4, customer_label, plan, duration_days,
-                                max_devices, status, payment_ref, notes
+                                max_devices, extra_devices, status, payment_ref, notes
                             )
-                            VALUES (%s, %s, %s, %s, %s, %s, 'unused', %s, %s)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, 'unused', %s, %s)
                             RETURNING *
                             """,
                             (
@@ -259,7 +303,8 @@ class PostgresLicenseStore:
                                 rec.get("customer_label", ""),
                                 rec["plan"],
                                 rec.get("duration_days"),
-                                int(rec.get("max_devices") or 2),
+                                int(rec.get("max_devices") or 1),
+                                max(0, int(rec.get("extra_devices") or 0)),
                                 rec.get("payment_ref", ""),
                                 rec.get("notes", ""),
                             ),
@@ -441,7 +486,9 @@ class PostgresLicenseStore:
     async def check_device(self, license_id: int, device_id: str) -> dict[str, Any]:
         return await asyncio.to_thread(self._check_device_sync, license_id, device_id)
 
-    def _deactivate_device_sync(self, license_id: int, device_id: str) -> dict[str, Any]:
+    def _deactivate_device_sync(self, license_id: int, device_id: str, admin_override: bool = False) -> dict[str, Any]:
+        now = _utcnow()
+        cutoff = now - dt.timedelta(days=30)
         with self._connect() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
@@ -450,10 +497,36 @@ class PostgresLicenseStore:
                     if not lic:
                         raise LicenseError("license_not_found", "Licence introuvable.", 404)
                     cur.execute(
-                        "DELETE FROM license_devices WHERE license_id = %s AND device_id = %s",
+                        "SELECT id FROM license_devices WHERE license_id = %s AND device_id = %s",
                         (lic["id"], device_id),
                     )
-                    removed = cur.rowcount > 0
+                    exists = cur.fetchone() is not None
+                    removed = False
+                    if exists:
+                        if not admin_override:
+                            cur.execute(
+                                "SELECT COUNT(*) AS cnt FROM license_device_swaps WHERE license_id = %s AND swapped_at >= %s",
+                                (lic["id"], cutoff),
+                            )
+                            swap_row = cur.fetchone() or {}
+                            swaps_used = int(swap_row.get("cnt") or 0)
+                            if swaps_used >= MAX_DEVICE_SWAPS_30D:
+                                raise LicenseError(
+                                    "device_swap_limit_reached",
+                                    "Limite de 2 changements d'appareil par période de 30 jours atteinte. En cas de perte ou de panne, contactez le support WhatsApp.",
+                                    429,
+                                    extra={"swaps_used": swaps_used, "max_swaps_30d": MAX_DEVICE_SWAPS_30D},
+                                )
+                        cur.execute(
+                            "DELETE FROM license_devices WHERE license_id = %s AND device_id = %s",
+                            (lic["id"], device_id),
+                        )
+                        removed = cur.rowcount > 0
+                        if removed and not admin_override:
+                            cur.execute(
+                                "INSERT INTO license_device_swaps (license_id, device_id, swapped_at) VALUES (%s, %s, %s)",
+                                (lic["id"], device_id, now),
+                            )
                     cur.execute(
                         "SELECT * FROM license_devices WHERE license_id = %s ORDER BY first_seen ASC",
                         (lic["id"],),
@@ -463,8 +536,8 @@ class PostgresLicenseStore:
                     res["removed"] = removed
                     return res
 
-    async def deactivate_device(self, license_id: int, device_id: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._deactivate_device_sync, license_id, device_id)
+    async def deactivate_device(self, license_id: int, device_id: str, admin_override: bool = False) -> dict[str, Any]:
+        return await asyncio.to_thread(self._deactivate_device_sync, license_id, device_id, admin_override)
 
     def _list_licenses_sync(self, query: str = "", status: str = "all") -> list[dict[str, Any]]:
         q = str(query or "").strip().lower()
@@ -649,6 +722,7 @@ class InMemoryLicenseStore:
         self._licenses: dict[int, dict[str, Any]] = {}
         self._hash_index: dict[str, int] = {}
         self._devices: dict[int, list[dict[str, Any]]] = {}
+        self._swaps: dict[int, list[dt.datetime]] = {}
         self._events: dict[str, dict[str, Any]] = {}
 
     async def init_schema(self) -> None:
@@ -674,7 +748,8 @@ class InMemoryLicenseStore:
                     "customer_label": rec.get("customer_label", ""),
                     "plan": rec["plan"],
                     "duration_days": rec.get("duration_days"),
-                    "max_devices": int(rec.get("max_devices") or 2),
+                    "max_devices": int(rec.get("max_devices") or 1),
+                    "extra_devices": max(0, int(rec.get("extra_devices") or 0)),
                     "status": "unused",
                     "created_at": now,
                     "activated_at": None,
@@ -780,16 +855,33 @@ class InMemoryLicenseStore:
             existing["last_seen"] = now
             return serialize_license(lic, list(devs))
 
-    async def deactivate_device(self, license_id: int, device_id: str) -> dict[str, Any]:
+    async def deactivate_device(self, license_id: int, device_id: str, admin_override: bool = False) -> dict[str, Any]:
+        now = _utcnow()
+        cutoff = now - dt.timedelta(days=30)
         with self._lock:
             lic = self._licenses.get(int(license_id))
             if not lic:
                 raise LicenseError("license_not_found", "Licence introuvable.", 404)
             devs = self._devices[lic["id"]]
-            before = len(devs)
-            self._devices[lic["id"]] = [d for d in devs if d["device_id"] != device_id]
+            exists = any(d["device_id"] == device_id for d in devs)
+            removed = False
+            if exists:
+                if not admin_override:
+                    recent = [ts for ts in self._swaps.get(lic["id"], []) if ts >= cutoff]
+                    self._swaps[lic["id"]] = recent
+                    if len(recent) >= MAX_DEVICE_SWAPS_30D:
+                        raise LicenseError(
+                            "device_swap_limit_reached",
+                            "Limite de 2 changements d'appareil par période de 30 jours atteinte. En cas de perte ou de panne, contactez le support WhatsApp.",
+                            429,
+                            extra={"swaps_used": len(recent), "max_swaps_30d": MAX_DEVICE_SWAPS_30D},
+                        )
+                self._devices[lic["id"]] = [d for d in devs if d["device_id"] != device_id]
+                removed = True
+                if not admin_override:
+                    self._swaps.setdefault(lic["id"], []).append(now)
             res = serialize_license(lic, list(self._devices[lic["id"]]))
-            res["removed"] = len(self._devices[lic["id"]]) < before
+            res["removed"] = removed
             return res
 
     async def list_licenses(self, query: str = "", status: str = "all") -> list[dict[str, Any]]:

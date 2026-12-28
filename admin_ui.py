@@ -155,11 +155,14 @@ ADMIN_HTML = r"""<!DOCTYPE html>
           <div>
             <label for="c-plan">Offre / Plan</label>
             <select id="c-plan">
-              <option value="starter_monthly" selected>Essentiel — 1 000 FCFA / 30 j (2 app.)</option>
-              <option value="plus_monthly">Plus — 2 000 FCFA / 30 j (5 app.)</option>
-              <option value="business_monthly">Business — 10 000 FCFA / 30 j (90 app.)</option>
-              <option value="enterprise_annual">Entreprise Annuel — 90 000 FCFA / 365 j (300 app.)</option>
-              <option value="lifetime">À vie — 180 000 FCFA / Illimité (300 app.)</option>
+              <option value="starter_monthly" selected>Essentiel — 1 000 FCFA / 30 j (1 app.)</option>
+              <option value="starter_annual">Essentiel Annuel — 10 000 FCFA / 365 j (1 app.)</option>
+              <option value="plus_monthly">Plus — 2 000 FCFA / 30 j (2 app. + Trafic)</option>
+              <option value="plus_annual">Plus Annuel — 25 000 FCFA / 365 j (2 app. + Trafic)</option>
+              <option value="business_monthly">Bureau / Cyber — 10 000 FCFA / 30 j (15 postes)</option>
+              <option value="enterprise_annual">Entreprise Annuel — 90 000 FCFA / 365 j (15 postes)</option>
+              <option value="fleet_monthly">Flotte — 1 500 FCFA / véh. / 30 j (1 app. + Trafic)</option>
+              <option value="lifetime">À vie (legacy) — 180 000 FCFA / Illimité</option>
             </select>
           </div>
           <div>
@@ -168,7 +171,11 @@ ADMIN_HTML = r"""<!DOCTYPE html>
           </div>
           <div>
             <label for="c-maxdev">Appareils max</label>
-            <input id="c-maxdev" type="number" min="1" max="1000" value="2" />
+            <input id="c-maxdev" type="number" min="1" max="1000" value="1" />
+          </div>
+          <div>
+            <label for="c-extradev">Postes suppl. (facturés)</label>
+            <input id="c-extradev" type="number" min="0" max="1000" value="0" />
           </div>
           <div>
             <label for="c-payref">Réf. paiement (optionnel)</label>
@@ -211,21 +218,27 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   "use strict";
   const KEY_SLOT = "netdrop_admin_api_key";
   const PLAN_DEFAULT_DEVICES = {
-    starter_monthly: 2,
-    plus_monthly: 5,
-    business_monthly: 90,
-    enterprise_annual: 300,
-    lifetime: 300,
-    trial: 2,
+    starter_monthly: 1,
+    starter_annual: 1,
+    plus_monthly: 2,
+    plus_annual: 2,
+    business_monthly: 15,
+    enterprise_annual: 15,
+    fleet_monthly: 1,
+    lifetime: 15,
+    trial: 1,
     monthly: 2,
     quarterly: 2,
     yearly: 2
   };
   const PLAN_LABELS = {
     starter_monthly: "Essentiel",
+    starter_annual: "Essentiel Annuel",
     plus_monthly: "Plus",
-    business_monthly: "Business",
+    plus_annual: "Plus Annuel",
+    business_monthly: "Bureau / Cyber",
     enterprise_annual: "Entreprise Annuel",
+    fleet_monthly: "Flotte",
     lifetime: "À vie",
     trial: "Essai 7 j (legacy)",
     monthly: "Mensuel (legacy)",
@@ -378,11 +391,15 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   el("create-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
+      const extraDev = Math.max(0, Number(el("c-extradev").value || 0));
+      const baseMax = PLAN_DEFAULT_DEVICES[el("c-plan").value] || 1;
+      const typedMax = Number(el("c-maxdev").value || baseMax);
       const payload = {
         customer_label: el("c-customer").value.trim(),
         plan: el("c-plan").value,
         quantity: Number(el("c-qty").value || 1),
-        max_devices: Number(el("c-maxdev").value || 2),
+        extra_devices: extraDev,
+        max_devices: extraDev > 0 && typedMax === baseMax ? (baseMax + extraDev) : typedMax,
         payment_ref: el("c-payref").value.trim(),
         notes: el("c-notes").value.trim()
       };
