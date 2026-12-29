@@ -23,6 +23,7 @@ from typing import Any, Optional
 from aiohttp import WSMsgType, web
 
 from admin_ui import ADMIN_HTML
+from drop_service import DropSessionStore, register_drop_routes
 from license_db import PostgresLicenseStore
 from license_service import LicenseService, register_license_routes
 from traffic_db import PostgresTrafficStore
@@ -42,6 +43,7 @@ class ClientSession:
     websocket: web.WebSocketResponse
     device_type: str = "pc"
     public_ip: str = ""
+    local_subnet: str = ""
     version: str = ""
     http_port: int = 0
     watched_peers: set[str] = field(default_factory=set)
@@ -90,6 +92,7 @@ class SignalingServer:
         if license_store is None and eff_db_url:
             license_store = PostgresLicenseStore(eff_db_url)
         self.license_store = license_store
+        self.drop_sessions = DropSessionStore()
         self.license_service = LicenseService(
             store=self.license_store,
             private_key_b64=private_key_b64,
@@ -122,6 +125,7 @@ class SignalingServer:
         app.router.add_get("/", self._handle_root)
         app.router.add_get("/healthz", self._handle_health)
         app.router.add_get("/health", self._handle_health)
+        register_drop_routes(app, self)
         register_license_routes(app, self.license_service, ADMIN_HTML)
         register_traffic_routes(app, self.traffic_service)
         return app
@@ -219,11 +223,15 @@ class SignalingServer:
         return str(request.remote or "").strip()
 
     def _build_nearby_peers(self, session: ClientSession) -> list[dict[str, Any]]:
-        if not session.public_ip:
-            return []
         nearby: list[dict[str, Any]] = []
         for other_id, other in list(self._clients.items()):
-            if other_id != session.peer_id and other.public_ip == session.public_ip:
+            if other_id == session.peer_id:
+                continue
+            same_public = bool(session.public_ip and other.public_ip and other.public_ip == session.public_ip)
+            same_subnet = bool(
+                session.local_subnet and other.local_subnet and other.local_subnet == session.local_subnet
+            )
+            if same_public or same_subnet:
                 nearby.append(
                     {
                         "id": other.peer_id,
@@ -231,15 +239,19 @@ class SignalingServer:
                         "type": other.device_type,
                         "version": other.version,
                         "http_port": other.http_port,
-                        "source": "same_ip",
+                        "source": "same_subnet" if same_subnet and not same_public else "same_ip",
                     }
                 )
         return nearby
 
-    async def _notify_same_ip_peers(self, public_ip: str) -> None:
-        if not public_ip:
+    async def _notify_same_ip_peers(self, public_ip: str, local_subnet: str = "") -> None:
+        if not public_ip and not local_subnet:
             return
-        targets = [s for s in list(self._clients.values()) if s.public_ip == public_ip]
+        targets = [
+            s for s in list(self._clients.values())
+            if (public_ip and s.public_ip == public_ip)
+            or (local_subnet and s.local_subnet and s.local_subnet == local_subnet)
+        ]
         if not targets:
             return
         tasks = [
@@ -319,6 +331,7 @@ class SignalingServer:
                     name = str(data.get("name") or peer_id).strip()[:64]
                     raw_type = str(data.get("device_type") or "pc").strip().lower()
                     device_type = "mobile" if raw_type == "mobile" else "pc"
+                    local_subnet = str(data.get("local_subnet") or "").strip()[:32]
                     version = str(data.get("version") or "").strip()[:32]
                     try:
                         http_port = int(data.get("http_port") or 0)
@@ -345,6 +358,7 @@ class SignalingServer:
                         websocket=ws,
                         device_type=device_type,
                         public_ip=public_ip,
+                        local_subnet=local_subnet,
                         version=version,
                         http_port=http_port,
                         watched_peers=watched,
@@ -383,7 +397,7 @@ class SignalingServer:
                         },
                     )
                     await self._notify_watchers(peer_id, session.name, True, session.device_type)
-                    await self._notify_same_ip_peers(session.public_ip)
+                    await self._notify_same_ip_peers(session.public_ip, session.local_subnet)
                     continue
 
                 if session is None:
@@ -416,12 +430,70 @@ class SignalingServer:
                     )
                     continue
 
+                if msg_type == "create_drop_session":
+                    sess = self.drop_sessions.create_session(
+                        host_peer_id=session.peer_id,
+                        host_name=session.name,
+                        device_type=session.device_type,
+                    )
+                    scheme = request.headers.get("X-Forwarded-Proto") or ("https" if request.secure else "http")
+                    host_hdr = request.headers.get("Host") or f"127.0.0.1:{self.bound_port}"
+                    drop_url = f"{scheme}://{host_hdr}/drop/{sess['session_id']}"
+                    await self._safe_send(
+                        ws,
+                        {
+                            "type": "drop_session_created",
+                            "session_id": sess["session_id"],
+                            "url": drop_url,
+                            "expires_in": sess["expires_in"],
+                            "expires_at": sess["expires_at"],
+                        },
+                    )
+                    continue
+
+                if msg_type == "join_drop_session":
+                    sid = str(data.get("session_id") or "").strip()
+                    paired = self.drop_sessions.pair_guest(sid, session.peer_id, session.name)
+                    if paired is None:
+                        await self._safe_send(
+                            ws,
+                            {
+                                "type": "drop_session_expired",
+                                "session_id": sid,
+                                "message": "Session expirée ou introuvable.",
+                            },
+                        )
+                        continue
+                    await self._safe_send(
+                        ws,
+                        {
+                            "type": "drop_session_paired",
+                            "session_id": paired["session_id"],
+                            "host_peer_id": paired["host_peer_id"],
+                            "host_name": paired["host_name"],
+                            "device_type": paired["device_type"],
+                        },
+                    )
+                    host_sess = self._clients.get(paired["host_peer_id"])
+                    if host_sess is not None:
+                        await self._safe_send(
+                            host_sess.websocket,
+                            {
+                                "type": "drop_peer_joined",
+                                "session_id": paired["session_id"],
+                                "peer_id": session.peer_id,
+                                "name": session.name,
+                                "device_type": session.device_type,
+                            },
+                        )
+                    continue
+
                 if msg_type == "update_name":
                     new_name = str(data.get("name") or session.peer_id).strip()[:64]
                     if new_name and new_name != session.name:
                         session.name = new_name
                         await self._notify_watchers(session.peer_id, session.name, True, session.device_type)
-                        await self._notify_same_ip_peers(session.public_ip)
+                        await self._notify_same_ip_peers(session.public_ip, session.local_subnet)
                     continue
 
                 if msg_type in RELAY_TYPES:
@@ -483,7 +555,7 @@ class SignalingServer:
                     del self._clients[session.peer_id]
                     logger.info("Déconnecté: %s (%s)", session.peer_id, session.name)
                     await self._notify_watchers(session.peer_id, session.name, False, session.device_type)
-                    await self._notify_same_ip_peers(session.public_ip)
+                    await self._notify_same_ip_peers(session.public_ip, session.local_subnet)
         return ws
 
 
