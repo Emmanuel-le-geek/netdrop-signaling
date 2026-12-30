@@ -16,6 +16,7 @@ from __future__ import annotations
 import collections
 import datetime as dt
 import logging
+import math
 import os
 import time
 from typing import Any, Callable, Optional
@@ -45,10 +46,12 @@ TRAFFIC_SEGMENT_COLORS: dict[str, str] = {
 }
 
 ORBIS_ROUTING_BASE = "https://api.tomtom.com/maps/orbis/routing/calculateRoute"
-ORBIS_INCIDENTS_URL = "https://api.tomtom.com/maps/orbis/traffic/incidentDetails"
-LEGACY_INCIDENTS_URL = "https://api.tomtom.com/traffic/services/5/incidentDetails"
+TOMTOM_INCIDENTS_V5_URL = "https://api.tomtom.com/traffic/services/5/incidentDetails"
+LEGACY_INCIDENTS_URL = TOMTOM_INCIDENTS_V5_URL
 LEGACY_ROUTING_BASE = "https://api.tomtom.com/routing/1/calculateRoute"
-INCIDENTS_FIELDS = "{incidents{type,geometry{type,coordinates},properties{id,iconCategory,magnitudeOfDelay,delay,from,to,events{description,code}}}}"
+INCIDENTS_FIELDS = "{incidents{type,geometry{type,coordinates},properties{id,iconCategory,magnitudeOfDelay,events{description,code},from,to,length,delay}}}"
+INCIDENTS_MAX_BBOX_AREA_KM2 = 8000.0
+INCIDENTS_4XX_COOLDOWN_S = 300.0
 ORBIS_TILE_URL = "https://api.tomtom.com/maps/orbis/traffic/flow/raster/tile"
 LEGACY_TILE_URL = "https://api.tomtom.com/traffic/map/4/tile/flow/relative0-dark"
 
@@ -124,6 +127,22 @@ def _parse_iso_utc(raw: Any) -> Optional[dt.datetime]:
     return parsed.astimezone(dt.timezone.utc)
 
 
+def estimate_bbox_area_km2(min_lon: float, min_lat: float, max_lon: float, max_lat: float) -> float:
+    """Estime la surface approximative d'une bbox EPSG:4326 en km²."""
+    height_km = abs(max_lat - min_lat) * 111.32
+    mid_lat = (min_lat + max_lat) / 2.0
+    width_km = abs(max_lon - min_lon) * 111.32 * max(0.0, math.cos(math.radians(mid_lat)))
+    return height_km * width_km
+
+
+def _is_degenerate_zero_bbox(min_lon: float, min_lat: float, max_lon: float, max_lat: float) -> bool:
+    mid_lon = (min_lon + max_lon) / 2.0
+    mid_lat = (min_lat + max_lat) / 2.0
+    return (abs(mid_lon) < 1e-5 and abs(mid_lat) < 1e-5) or (
+        abs(min_lon) < 1e-6 and abs(min_lat) < 1e-6 and abs(max_lon) < 1e-6 and abs(max_lat) < 1e-6
+    )
+
+
 def _parse_bbox(raw: str) -> tuple[float, float, float, float]:
     parts = [p.strip() for p in str(raw or "").split(",")]
     if len(parts) != 4:
@@ -132,11 +151,64 @@ def _parse_bbox(raw: str) -> tuple[float, float, float, float]:
         min_lon, min_lat, max_lon, max_lat = (float(p) for p in parts)
     except ValueError as exc:
         raise TrafficStoreError("invalid_bbox", "Valeurs numériques bbox invalides.", 400) from exc
+    if not all(math.isfinite(v) for v in (min_lon, min_lat, max_lon, max_lat)):
+        raise TrafficStoreError("invalid_bbox", "Coordonnées bbox non finies (NaN/Inf).", 400)
     if not (-180.0 <= min_lon < max_lon <= 180.0) or not (-90.0 <= min_lat < max_lat <= 90.0):
         raise TrafficStoreError("invalid_bbox", "Limites bbox hors plage ou inversées.", 400)
+    if _is_degenerate_zero_bbox(min_lon, min_lat, max_lon, max_lat):
+        raise TrafficStoreError("invalid_bbox", "Coordonnées bbox (0,0) invalides.", 400)
     if (max_lon - min_lon) > 10.0 or (max_lat - min_lat) > 10.0:
         raise TrafficStoreError("bbox_too_large", "Zone bbox trop vaste (max 10°).", 400)
     return min_lon, min_lat, max_lon, max_lat
+
+
+def validate_incidents_bbox(raw: str) -> tuple[float, float, float, float]:
+    """Valide une bbox TomTom Incident Details v5 (ordre minLon,minLat,maxLon,maxLat et <= 8 000 km²)."""
+    min_lon, min_lat, max_lon, max_lat = _parse_bbox(raw)
+    area_km2 = estimate_bbox_area_km2(min_lon, min_lat, max_lon, max_lat)
+    if area_km2 > INCIDENTS_MAX_BBOX_AREA_KM2:
+        raise TrafficStoreError(
+            "bbox_too_large",
+            f"Surface bbox trop vaste ({area_km2:.0f} km² > {INCIDENTS_MAX_BBOX_AREA_KM2:.0f} km²).",
+            400,
+        )
+    return min_lon, min_lat, max_lon, max_lat
+
+
+def build_tomtom_incidents_url(
+    min_lon: float,
+    min_lat: float,
+    max_lon: float,
+    max_lat: float,
+    api_key: str,
+    *,
+    language: str = "fr-FR",
+    time_validity_filter: str = "present",
+) -> str:
+    """Construit l'URL officielle TomTom Traffic Incident Details v5 strictement encodée."""
+    clean_key = str(api_key or "").strip()
+    if not clean_key:
+        raise ValueError("Clé API TomTom vide.")
+    vals = (float(min_lon), float(min_lat), float(max_lon), float(max_lat))
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError("Coordonnées bbox non finies.")
+    mn_lon, mn_lat, mx_lon, mx_lat = vals
+    if not (-180.0 <= mn_lon < mx_lon <= 180.0) or not (-90.0 <= mn_lat < mx_lat <= 90.0):
+        raise ValueError("Ordre bbox invalide (attendu : minLon,minLat,maxLon,maxLat).")
+    if _is_degenerate_zero_bbox(mn_lon, mn_lat, mx_lon, mx_lat):
+        raise ValueError("Coordonnées bbox (0,0) invalides.")
+    area_km2 = estimate_bbox_area_km2(mn_lon, mn_lat, mx_lon, mx_lat)
+    if area_km2 > INCIDENTS_MAX_BBOX_AREA_KM2:
+        raise ValueError(f"Surface bbox trop vaste ({area_km2:.0f} km² > {INCIDENTS_MAX_BBOX_AREA_KM2:.0f} km²).")
+    bbox_str = f"{mn_lon:.6f},{mn_lat:.6f},{mx_lon:.6f},{mx_lat:.6f}"
+    return (
+        f"{TOMTOM_INCIDENTS_V5_URL}"
+        f"?bbox={quote(bbox_str, safe=',')}"
+        f"&fields={quote(INCIDENTS_FIELDS, safe='')}"
+        f"&language={quote(language, safe='-')}"
+        f"&timeValidityFilter={quote(time_validity_filter, safe='')}"
+        f"&key={quote(clean_key, safe='')}"
+    )
 
 
 def _extract_coord_pair(raw: Any, label: str) -> tuple[float, float]:
@@ -293,6 +365,7 @@ def _normalize_tomtom_incidents(data: dict[str, Any]) -> list[dict[str, Any]]:
                 "from": str(props.get("from") or "").strip(),
                 "to": str(props.get("to") or "").strip(),
                 "delay_s": int(round(float(props.get("delay") or 0))),
+                "length_m": int(round(float(props.get("length") or 0))),
                 "magnitude": int(props.get("magnitudeOfDelay") or 0),
                 "coordinates": point,
                 "geometry": geom if geom_type else None,
@@ -333,6 +406,8 @@ class TrafficService:
         self._incidents_cache = TTLCache(max_entries=128, now_fn=now_fn)
         self._tile_cache = TTLCache(max_entries=TILE_CACHE_MAX_ENTRIES, now_fn=now_fn)
         self._clock_now = now_fn or time.time
+        self._mono_now = now_fn or time.monotonic
+        self._incidents_paused_until: float = 0.0
         self._mem_usage_daily: dict[tuple[str, str], int] = {}
         self._mem_traffic_locks: dict[int, tuple[str, float]] = {}
 
@@ -686,56 +761,81 @@ class TrafficService:
                 {"ok": True, "available": False, "reason": "traffic_not_configured", "incidents": []}
             )
 
-        bbox_str = f"{min_lon:.4f},{min_lat:.4f},{max_lon:.4f},{max_lat:.4f}"
+        area_km2 = estimate_bbox_area_km2(min_lon, min_lat, max_lon, max_lat)
+        if area_km2 > INCIDENTS_MAX_BBOX_AREA_KM2:
+            return web.json_response(
+                {
+                    "ok": True,
+                    "available": True,
+                    "skipped": "bbox_too_large",
+                    "area_km2": round(area_km2, 1),
+                    "incidents": [],
+                }
+            )
+
+        now_mono = self._mono_now()
+        if now_mono < self._incidents_paused_until:
+            return web.json_response(
+                {
+                    "ok": True,
+                    "available": False,
+                    "paused": True,
+                    "reason": "incidents_paused_after_4xx",
+                    "incidents": [],
+                }
+            )
+
         cache_key = f"i:{min_lon:.2f},{min_lat:.2f},{max_lon:.2f},{max_lat:.2f}"
         cached = self._incidents_cache.get(cache_key)
         if cached is not None:
             return web.json_response({**cached, "cached": True})
 
-        orbis_params = {
-            "apiVersion": "2",
-            "bbox": bbox_str,
-            "fields": INCIDENTS_FIELDS,
-            "language": "fr-FR",
-            "timeValidityFilter": "present",
-            "key": self._tomtom_api_key,
-        }
-        legacy_params = {
-            "bbox": bbox_str,
-            "fields": INCIDENTS_FIELDS,
-            "language": "fr-FR",
-            "timeValidityFilter": "present",
-            "key": self._tomtom_api_key,
-        }
-        provider_used = "tomtom_orbis"
+        try:
+            v5_url = build_tomtom_incidents_url(
+                min_lon,
+                min_lat,
+                max_lon,
+                max_lat,
+                self._tomtom_api_key,
+                language="fr-FR",
+                time_validity_filter="present",
+            )
+        except ValueError as exc:
+            return web.json_response(
+                {"ok": True, "available": True, "skipped": "invalid_incidents_bbox", "message": str(exc), "incidents": []}
+            )
 
         try:
             session = await self._get_http()
-            async with session.get(ORBIS_INCIDENTS_URL, params=orbis_params) as resp:
-                if resp.status in (400, 404):
-                    text_orbis = _sanitize_secret(await resp.text(), self._tomtom_api_key)
-                    logger.warning("TomTom Orbis incidents HTTP %s: %s — fallback v5", resp.status, text_orbis[:200])
-                    async with session.get(LEGACY_INCIDENTS_URL, params=legacy_params) as fallback:
-                        if fallback.status != 200:
-                            text = _sanitize_secret(await fallback.text(), self._tomtom_api_key)
-                            logger.warning("TomTom incidents fallback HTTP %s: %s", fallback.status, text[:200])
-                            return web.json_response(
-                                {"ok": False, "available": True, "error": "upstream_error", "message": f"Erreur incidents trafic (HTTP {fallback.status})."},
-                                status=502,
-                            )
-                        raw = await fallback.json()
-                        provider_used = "tomtom_v5"
-                elif resp.status != 200:
+            async with session.get(v5_url) as resp:
+                if resp.status in (400, 403, 404):
                     text = _sanitize_secret(await resp.text(), self._tomtom_api_key)
-                    logger.warning("TomTom incidents HTTP %s: %s", resp.status, text[:200])
+                    self._incidents_paused_until = self._mono_now() + INCIDENTS_4XX_COOLDOWN_S
+                    logger.warning(
+                        "TomTom v5 incidentDetails HTTP %s — pause %.0fs: %s",
+                        resp.status,
+                        INCIDENTS_4XX_COOLDOWN_S,
+                        text[:400],
+                    )
+                    return web.json_response(
+                        {
+                            "ok": True,
+                            "available": False,
+                            "paused": True,
+                            "upstream_status": resp.status,
+                            "incidents": [],
+                        }
+                    )
+                if resp.status != 200:
+                    text = _sanitize_secret(await resp.text(), self._tomtom_api_key)
+                    logger.warning("TomTom v5 incidentDetails HTTP %s: %s", resp.status, text[:240])
                     return web.json_response(
                         {"ok": False, "available": True, "error": "upstream_error", "message": f"Erreur incidents trafic (HTTP {resp.status})."},
                         status=502,
                     )
-                else:
-                    raw = await resp.json()
+                raw = await resp.json()
         except Exception as exc:
-            logger.warning("TomTom incidents exception: %s", _sanitize_secret(str(exc), self._tomtom_api_key))
+            logger.warning("TomTom v5 incidentDetails exception: %s", _sanitize_secret(str(exc), self._tomtom_api_key))
             return web.json_response(
                 {"ok": False, "available": True, "error": "upstream_unavailable", "message": "Service incidents inaccessible."},
                 status=502,
@@ -745,7 +845,7 @@ class TrafficService:
         payload = {
             "ok": True,
             "available": True,
-            "provider": provider_used,
+            "provider": "tomtom_v5",
             "cached": False,
             "incidents": incidents,
         }
