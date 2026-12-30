@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import base64
 import collections
 import datetime as dt
 import hashlib
 import hmac
 import json
 import logging
+import math
 import os
+import re
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from aiohttp import web
 
@@ -126,13 +129,14 @@ DEFAULT_FREE_LIMITS: dict[str, Any] = {
     "max_devices": 1,
     "max_paired_devices": 1,
     "p2p_transfers_per_day": 5,
-    "p2p_max_file_mb": 500,
+    "p2p_max_file_mb": 200,
+    "p2p_max_concurrent": 1,
     "video_downloads_per_day": 3,
     "video_max_height": 720,
     "video_max_concurrent": 1,
     "browser_unlimited": True,
     "live_traffic_enabled": False,
-    "daily_traffic_route_quota": 0,
+    "daily_traffic_route_quota": 8,
 }
 
 PLAN_LABELS_FR: dict[str, str] = {
@@ -283,8 +287,11 @@ class LicenseService:
         admin_api_key: Optional[str] = None,
         support_whatsapp: Optional[str] = None,
         rate_limit_per_min: Optional[int] = None,
+        now_fn: Optional[Callable[[], dt.datetime]] = None,
     ) -> None:
         self.store = store
+        self._now_fn = now_fn or (lambda: dt.datetime.now(dt.timezone.utc))
+        self.trial_days = PUBLIC_TRIAL_DAYS
         self.admin_api_key = (
             admin_api_key if admin_api_key is not None else os.environ.get("ADMIN_API_KEY", "").strip()
         )
@@ -293,6 +300,7 @@ class LicenseService:
         )
         self.singpay_secret = os.environ.get("SINGPAY_WEBHOOK_SECRET", "").strip()
         self.lemonsqueezy_secret = os.environ.get("LEMONSQUEEZY_WEBHOOK_SECRET", "").strip()
+        self._trial_hmac_secret = os.environ.get("TRIAL_TOKEN_SECRET", "").strip()
 
         raw_priv = (
             private_key_b64
@@ -311,6 +319,40 @@ class LicenseService:
             except ValueError:
                 rate_limit_per_min = 5
         self.activate_limiter = IpRateLimiter(max_requests=rate_limit_per_min, window_seconds=60)
+        self.trial_limiter = IpRateLimiter(max_requests=30, window_seconds=60)
+
+    def _now_utc(self) -> dt.datetime:
+        val = self._now_fn()
+        if val.tzinfo is None:
+            val = val.replace(tzinfo=dt.timezone.utc)
+        return val.astimezone(dt.timezone.utc)
+
+    @staticmethod
+    def _parse_iso_utc(raw: Any) -> Optional[dt.datetime]:
+        if raw is None:
+            return None
+        s = str(raw).strip()
+        if not s:
+            return None
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            parsed = dt.datetime.fromisoformat(s)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+
+    def _sign_trial_token(self, payload: dict[str, Any]) -> tuple[str, str]:
+        if self._private_key is not None:
+            return sign_license_token(payload, self._private_key), "ed25519"
+        body = json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+        secret = (self._trial_hmac_secret or self.admin_api_key or "netdrop-trial-dev").encode("utf-8")
+        sig = hmac.new(secret, body, hashlib.sha256).digest()
+        b_body = base64.urlsafe_b64encode(body).rstrip(b"=").decode("ascii")
+        b_sig = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
+        return f"{b_body}.{b_sig}", "hs256"
 
     def set_private_key_b64(self, priv_b64: str) -> None:
         self._private_key = load_private_key_from_b64(priv_b64)
@@ -387,6 +429,125 @@ class LicenseService:
 
     async def handle_config(self, _request: web.Request) -> web.Response:
         return web.json_response(self.get_public_config())
+
+    async def handle_trial_status(self, request: web.Request) -> web.Response:
+        ip = extract_http_client_ip(request)
+        allowed, retry_after = self.trial_limiter.allow(ip)
+        if not allowed:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "rate_limited",
+                    "message": f"Trop de vérifications d'essai. Réessayez dans {retry_after} s.",
+                    "retry_after": retry_after,
+                },
+                status=429,
+                headers={"Retry-After": str(retry_after)},
+            )
+        try:
+            store = self._require_store()
+            data = await self._read_json(request)
+            fp_hash = str(data.get("device_fingerprint_hash") or "").strip().lower()
+            if not re.fullmatch(r"[a-z0-9]{16,128}", fp_hash):
+                raise LicenseError(
+                    "invalid_fingerprint",
+                    "Empreinte matérielle invalide.",
+                    400,
+                )
+            platform = str(data.get("platform") or "unknown").strip().lower()
+            if platform not in {"windows", "android", "macos", "unknown"}:
+                platform = "unknown"
+            device_id = str(data.get("device_id") or "").strip()[:128]
+            raw_token = str(data.get("token") or "").strip()
+
+            ip_hash = hashlib.sha256(str(ip or "").encode("utf-8")).hexdigest()
+            now = self._now_utc()
+            now_iso = now.isoformat().replace("+00:00", "Z")
+
+            trial_row = await store.get_or_create_device_trial(
+                device_fingerprint_hash=fp_hash,
+                platform=platform,
+                first_seen_ip_hash=ip_hash,
+                trial_days=self.trial_days,
+                now=now,
+            )
+            exp_dt = self._parse_iso_utc(trial_row.get("trial_expires_at")) or now
+
+            # Détermine si l'appareil dispose déjà d'une licence active et non expirée
+            is_licensed = False
+            if raw_token and self._public_key is not None:
+                try:
+                    tok_payload = verify_license_token(raw_token, self._public_key)
+                    tok_dev = str(tok_payload.get("device_id") or "").strip()
+                    tok_lic_id = int(tok_payload.get("license_id") or 0)
+                    tok_exp = self._parse_iso_utc(tok_payload.get("expires_at"))
+                    if (not device_id or tok_dev == device_id) and (tok_exp is None or tok_exp > now):
+                        if tok_lic_id > 0:
+                            lic_row = await store.get_license_by_id(tok_lic_id)
+                            if lic_row and lic_row.get("effective_status") == "active":
+                                is_licensed = True
+                except Exception:
+                    is_licensed = False
+
+            if not is_licensed and device_id and hasattr(store, "get_active_license_for_device"):
+                lic_for_dev = await store.get_active_license_for_device(device_id, now=now)
+                if lic_for_dev is not None:
+                    is_licensed = True
+
+            if is_licensed:
+                status = "licensed"
+                seconds_remaining = 0
+                days_remaining = 0
+                offline_valid_until = now + dt.timedelta(hours=24)
+                plan_name = "licensed"
+            elif now < exp_dt:
+                status = "active"
+                seconds_remaining = max(0, int((exp_dt - now).total_seconds()))
+                days_remaining = max(1, math.ceil(seconds_remaining / 86400.0))
+                offline_valid_until = min(exp_dt, now + dt.timedelta(hours=24))
+                plan_name = "trial"
+            else:
+                status = "expired"
+                seconds_remaining = 0
+                days_remaining = 0
+                offline_valid_until = now + dt.timedelta(hours=24)
+                plan_name = "free"
+
+            offline_iso = offline_valid_until.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+            token_payload = {
+                "kind": "trial_status",
+                "device_fingerprint_hash": fp_hash,
+                "device_id": device_id,
+                "platform": platform,
+                "status": status,
+                "plan": plan_name,
+                "trial_started_at": trial_row.get("trial_started_at"),
+                "trial_expires_at": trial_row.get("trial_expires_at"),
+                "server_now_utc": now_iso,
+                "offline_valid_until": offline_iso,
+                "issued_at": now_iso,
+            }
+            trial_token, token_alg = self._sign_trial_token(token_payload)
+
+            return web.json_response(
+                {
+                    "ok": True,
+                    "status": status,
+                    "days_remaining": days_remaining,
+                    "seconds_remaining": seconds_remaining,
+                    "trial_started_at": trial_row.get("trial_started_at"),
+                    "trial_expires_at": trial_row.get("trial_expires_at"),
+                    "server_now_utc": now_iso,
+                    "offline_valid_until": offline_iso,
+                    "trial_token": trial_token,
+                    "token_alg": token_alg,
+                }
+            )
+        except LicenseError as err:
+            return self._error_response(err)
+        except Exception as exc:
+            logger.exception("Erreur /api/trial/status : %s", exc)
+            return web.json_response({"ok": False, "error": "server_error", "message": "Erreur serveur."}, status=500)
 
     async def handle_activate(self, request: web.Request) -> web.Response:
         ip = extract_http_client_ip(request)
@@ -811,6 +972,7 @@ def register_license_routes(app: web.Application, service: LicenseService, admin
     app.router.add_get("/admin", _handle_admin_page)
     app.router.add_get("/admin/", _handle_admin_page)
     app.router.add_get("/api/license/config", service.handle_config)
+    app.router.add_post("/api/trial/status", service.handle_trial_status)
     app.router.add_post("/api/license/activate", service.handle_activate)
     app.router.add_post("/api/license/check", service.handle_check)
     app.router.add_post("/api/license/deactivate", service.handle_deactivate)

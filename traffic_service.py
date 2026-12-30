@@ -33,10 +33,15 @@ from traffic_db import TrafficStoreError
 logger = logging.getLogger("netdrop.traffic.service")
 
 ROUTE_CACHE_TTL_S = 75.0
-INCIDENTS_CACHE_TTL_S = 120.0
+INCIDENTS_CACHE_TTL_S = 150.0
 TILE_CACHE_TTL_S = 90.0
 TILE_CACHE_MAX_ENTRIES = 256
 TRAFFIC_LOCK_TTL_SECONDS = 600  # 10 minutes
+TRIAL_FREE_DAILY_ROUTE_QUOTA = 8
+INCIDENTS_GRID_DEG = 0.05
+DEFAULT_FREE_TIER_SOFT_LIMIT_PCT = 80.0
+DEFAULT_FREE_TIER_DAILY_BUDGET = 2500
+DEFAULT_FREE_TIER_DAILY_TILE_BUDGET = 6000
 
 TRAFFIC_SEGMENT_COLORS: dict[str, str] = {
     "free": "#10B981",
@@ -133,6 +138,32 @@ def estimate_bbox_area_km2(min_lon: float, min_lat: float, max_lon: float, max_l
     mid_lat = (min_lat + max_lat) / 2.0
     width_km = abs(max_lon - min_lon) * 111.32 * max(0.0, math.cos(math.radians(mid_lat)))
     return height_km * width_km
+
+
+def snap_bbox_to_grid(
+    min_lon: float,
+    min_lat: float,
+    max_lon: float,
+    max_lat: float,
+    grid_deg: float = INCIDENTS_GRID_DEG,
+) -> tuple[str, tuple[float, float, float, float]]:
+    """Arrondit une bbox vers une grille géographique stable pour partager le cache TomTom entre utilisateurs."""
+    for step in (float(grid_deg), 0.02):
+        if step <= 0:
+            continue
+        gmin_lon = max(-180.0, math.floor(min_lon / step) * step)
+        gmin_lat = max(-90.0, math.floor(min_lat / step) * step)
+        gmax_lon = min(180.0, math.ceil(max_lon / step) * step)
+        gmax_lat = min(90.0, math.ceil(max_lat / step) * step)
+        if gmax_lon <= gmin_lon:
+            gmax_lon = min(180.0, gmin_lon + step)
+        if gmax_lat <= gmin_lat:
+            gmax_lat = min(90.0, gmin_lat + step)
+        if estimate_bbox_area_km2(gmin_lon, gmin_lat, gmax_lon, gmax_lat) <= INCIDENTS_MAX_BBOX_AREA_KM2:
+            key = f"g:{gmin_lon:.3f},{gmin_lat:.3f},{gmax_lon:.3f},{gmax_lat:.3f}"
+            return key, (gmin_lon, gmin_lat, gmax_lon, gmax_lat)
+    key = f"g:{min_lon:.3f},{min_lat:.3f},{max_lon:.3f},{max_lat:.3f}"
+    return key, (min_lon, min_lat, max_lon, max_lat)
 
 
 def _is_degenerate_zero_bbox(min_lon: float, min_lat: float, max_lon: float, max_lat: float) -> bool:
@@ -385,6 +416,9 @@ class TrafficService:
         http_client: Optional[aiohttp.ClientSession] = None,
         require_pro_token: Optional[bool] = None,
         now_fn: Optional[Callable[[], float]] = None,
+        free_tier_soft_limit_pct: Optional[float] = None,
+        free_tier_daily_budget: Optional[int] = None,
+        free_tier_daily_tile_budget: Optional[int] = None,
     ) -> None:
         self.store = store
         self.license_service = license_service
@@ -399,6 +433,36 @@ class TrafficService:
         else:
             self.require_pro_token = bool(require_pro_token)
 
+        if free_tier_soft_limit_pct is None:
+            try:
+                self.free_tier_soft_limit_pct = float(
+                    os.environ.get("TOMTOM_FREE_TIER_SOFT_LIMIT_PCT", str(DEFAULT_FREE_TIER_SOFT_LIMIT_PCT))
+                )
+            except ValueError:
+                self.free_tier_soft_limit_pct = DEFAULT_FREE_TIER_SOFT_LIMIT_PCT
+        else:
+            self.free_tier_soft_limit_pct = float(free_tier_soft_limit_pct)
+
+        if free_tier_daily_budget is None:
+            try:
+                self.free_tier_daily_budget = max(
+                    1, int(os.environ.get("TOMTOM_FREE_TIER_DAILY_BUDGET", str(DEFAULT_FREE_TIER_DAILY_BUDGET)))
+                )
+            except ValueError:
+                self.free_tier_daily_budget = DEFAULT_FREE_TIER_DAILY_BUDGET
+        else:
+            self.free_tier_daily_budget = max(1, int(free_tier_daily_budget))
+
+        if free_tier_daily_tile_budget is None:
+            try:
+                self.free_tier_daily_tile_budget = max(
+                    1, int(os.environ.get("TOMTOM_FREE_TIER_DAILY_TILE_BUDGET", str(DEFAULT_FREE_TIER_DAILY_TILE_BUDGET)))
+                )
+            except ValueError:
+                self.free_tier_daily_tile_budget = DEFAULT_FREE_TIER_DAILY_TILE_BUDGET
+        else:
+            self.free_tier_daily_tile_budget = max(1, int(free_tier_daily_tile_budget))
+
         self._external_http_client = http_client is not None
         self._http_client = http_client
 
@@ -410,6 +474,9 @@ class TrafficService:
         self._incidents_paused_until: float = 0.0
         self._mem_usage_daily: dict[tuple[str, str], int] = {}
         self._mem_traffic_locks: dict[int, tuple[str, float]] = {}
+        self._tomtom_calls_day: str = ""
+        self._tomtom_calls_count: int = 0
+        self._tomtom_tile_calls_count: int = 0
 
         # Rate limiters stricts pour préserver le quota gratuit TomTom et éviter le spam
         self._route_limiter_pro = IpRateLimiter(max_requests=20, window_seconds=60)
@@ -426,6 +493,99 @@ class TrafficService:
     @property
     def has_tomtom_key(self) -> bool:
         return bool(self._tomtom_api_key)
+
+    def _today_utc_str(self) -> str:
+        return dt.datetime.now(dt.timezone.utc).date().isoformat()
+
+    def _record_tomtom_upstream_call(self, count: int = 1, kind: str = "non_tile") -> int:
+        today = self._today_utc_str()
+        if self._tomtom_calls_day != today:
+            self._tomtom_calls_day = today
+            self._tomtom_calls_count = 0
+            self._tomtom_tile_calls_count = 0
+        inc = max(0, int(count))
+        if kind == "tile":
+            self._tomtom_tile_calls_count += inc
+            return self._tomtom_tile_calls_count
+        self._tomtom_calls_count += inc
+        return self._tomtom_calls_count
+
+    def get_tomtom_quota_status(self) -> dict[str, Any]:
+        today = self._today_utc_str()
+        used = self._tomtom_calls_count if self._tomtom_calls_day == today else 0
+        tile_used = self._tomtom_tile_calls_count if self._tomtom_calls_day == today else 0
+        pct = (used / float(self.free_tier_daily_budget)) * 100.0 if self.free_tier_daily_budget > 0 else 100.0
+        tile_pct = (
+            (tile_used / float(self.free_tier_daily_tile_budget)) * 100.0
+            if self.free_tier_daily_tile_budget > 0
+            else 100.0
+        )
+        return {
+            "day_utc": today,
+            "calls_used": used,
+            "daily_budget": self.free_tier_daily_budget,
+            "usage_pct": round(pct, 2),
+            "soft_limit_pct": self.free_tier_soft_limit_pct,
+            "circuit_open": pct >= self.free_tier_soft_limit_pct,
+            "tile_calls_used": tile_used,
+            "daily_tile_budget": self.free_tier_daily_tile_budget,
+            "tile_usage_pct": round(tile_pct, 2),
+            "tile_circuit_open": tile_pct >= self.free_tier_soft_limit_pct,
+        }
+
+    def is_free_tier_circuit_open(self, kind: str = "non_tile") -> bool:
+        st = self.get_tomtom_quota_status()
+        if kind == "tile":
+            return bool(st["tile_circuit_open"] or st["circuit_open"])
+        return bool(st["circuit_open"])
+
+    @staticmethod
+    def _classify_account_tier(token_payload: Optional[dict[str, Any]]) -> str:
+        if not isinstance(token_payload, dict):
+            return "free"
+        if token_payload.get("kind") == "trial_status":
+            st = str(token_payload.get("status") or "").strip().lower()
+            if st == "licensed":
+                return "licensed"
+            if st == "active":
+                return "trial"
+            return "free"
+        plan = str(token_payload.get("plan") or "free").strip().lower()
+        if not plan or plan == "free":
+            return "free"
+        if plan == "trial":
+            return "trial"
+        return "licensed"
+
+    async def _consume_trial_free_route_quota(self, request: web.Request, token_payload: Optional[dict[str, Any]]) -> Optional[web.Response]:
+        dev_id = str((token_payload or {}).get("device_id") or request.headers.get("X-Device-Id") or "").strip()[:64]
+        ip = extract_http_client_ip(request)
+        quota_key = f"tf:{dev_id}" if dev_id else f"tf_ip:{ip}"
+        limit = TRIAL_FREE_DAILY_ROUTE_QUOTA
+        if self.store is not None and hasattr(self.store, "consume_daily_route_quota"):
+            allowed, used, limit = await self.store.consume_daily_route_quota(quota_key, limit)
+        else:
+            today = self._today_utc_str()
+            mk = (today, quota_key)
+            used = int(self._mem_usage_daily.get(mk, 0))
+            if used >= limit:
+                allowed = False
+            else:
+                used += 1
+                self._mem_usage_daily[mk] = used
+                allowed = True
+        if not allowed:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "daily_route_quota_exceeded",
+                    "message": f"Limite quotidienne atteinte ({limit} itinéraires/jour en mode essai ou gratuit).",
+                    "quota_limit": limit,
+                    "quota_used": used,
+                },
+                status=429,
+            )
+        return None
 
     async def _get_http(self) -> aiohttp.ClientSession:
         if self._http_client is None or self._http_client.closed:
@@ -601,7 +761,8 @@ class TrafficService:
         if err_resp is not None:
             return err_resp
 
-        if token_payload is not None:
+        account_tier = self._classify_account_tier(token_payload)
+        if account_tier == "licensed" and token_payload is not None:
             lic_id = int(token_payload.get("license_id") or 0)
             dev_id = str(token_payload.get("device_id") or "").strip()
             live_enabled, daily_quota = self._resolve_traffic_policy(token_payload)
@@ -622,6 +783,20 @@ class TrafficService:
                 quota_err = await self._consume_license_route_quota(lic_id, daily_quota)
                 if quota_err is not None:
                     return quota_err
+        else:
+            if self.is_free_tier_circuit_open():
+                return web.json_response(
+                    {
+                        "ok": True,
+                        "available": False,
+                        "circuit_breaker": True,
+                        "reason": "quota_shield_active",
+                        "routes": [],
+                    }
+                )
+            quota_err = await self._consume_trial_free_route_quota(request, token_payload)
+            if quota_err is not None:
+                return quota_err
 
         try:
             body = await request.json()
@@ -693,10 +868,12 @@ class TrafficService:
         provider_used = "tomtom_orbis"
         try:
             session = await self._get_http()
+            self._record_tomtom_upstream_call()
             async with session.get(orbis_url, params=orbis_params) as resp:
                 if resp.status in (400, 404):
                     text_orbis = _sanitize_secret(await resp.text(), self._tomtom_api_key)
                     logger.warning("TomTom Orbis route HTTP %s: %s — fallback Routing v1", resp.status, text_orbis[:200])
+                    self._record_tomtom_upstream_call()
                     async with session.get(legacy_url, params=legacy_params) as fb:
                         if fb.status != 200:
                             text = _sanitize_secret(await fb.text(), self._tomtom_api_key)
@@ -745,11 +922,23 @@ class TrafficService:
         return web.json_response(payload)
 
     async def handle_incidents(self, request: web.Request) -> web.Response:
-        _, err_resp = self._check_access(
+        token_payload, err_resp = self._check_access(
             request, self._incidents_limiter_pro, self._incidents_limiter_ip, enforce_pro_env=True
         )
         if err_resp is not None:
             return err_resp
+
+        account_tier = self._classify_account_tier(token_payload)
+        if account_tier != "licensed" and self.is_free_tier_circuit_open():
+            return web.json_response(
+                {
+                    "ok": True,
+                    "available": False,
+                    "circuit_breaker": True,
+                    "reason": "quota_shield_active",
+                    "incidents": [],
+                }
+            )
 
         try:
             min_lon, min_lat, max_lon, max_lat = _parse_bbox(request.query.get("bbox", ""))
@@ -785,17 +974,19 @@ class TrafficService:
                 }
             )
 
-        cache_key = f"i:{min_lon:.2f},{min_lat:.2f},{max_lon:.2f},{max_lat:.2f}"
+        cache_key, (gmin_lon, gmin_lat, gmax_lon, gmax_lat) = snap_bbox_to_grid(
+            min_lon, min_lat, max_lon, max_lat
+        )
         cached = self._incidents_cache.get(cache_key)
         if cached is not None:
             return web.json_response({**cached, "cached": True})
 
         try:
             v5_url = build_tomtom_incidents_url(
-                min_lon,
-                min_lat,
-                max_lon,
-                max_lat,
+                gmin_lon,
+                gmin_lat,
+                gmax_lon,
+                gmax_lat,
                 self._tomtom_api_key,
                 language="fr-FR",
                 time_validity_filter="present",
@@ -807,6 +998,7 @@ class TrafficService:
 
         try:
             session = await self._get_http()
+            self._record_tomtom_upstream_call()
             async with session.get(v5_url) as resp:
                 if resp.status in (400, 403, 404):
                     text = _sanitize_secret(await resp.text(), self._tomtom_api_key)
@@ -859,7 +1051,8 @@ class TrafficService:
         if err_resp is not None:
             return err_resp
 
-        if token_payload is not None:
+        account_tier = self._classify_account_tier(token_payload)
+        if account_tier == "licensed" and token_payload is not None:
             lic_id = int(token_payload.get("license_id") or 0)
             dev_id = str(token_payload.get("device_id") or "").strip()
             live_enabled, _ = self._resolve_traffic_policy(token_payload)
@@ -875,6 +1068,12 @@ class TrafficService:
             lock_err = await self._acquire_live_lock(lic_id, dev_id)
             if lock_err is not None:
                 return lock_err
+        elif self.is_free_tier_circuit_open(kind="tile"):
+            return web.json_response(
+                {"ok": False, "available": False, "circuit_breaker": True, "error": "quota_shield_active"},
+                status=503,
+                headers={"X-Traffic-Circuit-Breaker": "1"},
+            )
 
         try:
             z = int(request.match_info["z"])
@@ -907,8 +1106,10 @@ class TrafficService:
 
         try:
             session = await self._get_http()
+            self._record_tomtom_upstream_call(kind="tile")
             async with session.get(orbis_url, params=orbis_params) as resp:
                 if resp.status in (400, 404):
+                    self._record_tomtom_upstream_call(kind="tile")
                     async with session.get(legacy_url, params=legacy_params) as fb:
                         if fb.status != 200:
                             logger.warning("TomTom tile fallback HTTP %s", fb.status)

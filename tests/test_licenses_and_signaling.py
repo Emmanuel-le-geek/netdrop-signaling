@@ -85,36 +85,41 @@ async def test_full_suite() -> None:
                 cfg = await r.json()
                 assert cfg["currency"] == "FCFA"
                 assert cfg["trial_days"] == 7
-                assert cfg["support_whatsapp"] == "+24177000000"
+                assert cfg["support_whatsapp"] == "24177000000"
                 assert cfg["payment_methods"] == {"whatsapp": True, "singpay": False, "lemonsqueezy": False}
                 assert cfg["whatsapp_enabled"] is True
                 assert cfg["singpay_enabled"] is False
                 assert cfg["lemonsqueezy_enabled"] is False
                 assert cfg["public_key_b64"] == pub_b64
                 assert cfg["free_limits"] == {
+                    "max_devices": 1,
+                    "max_paired_devices": 1,
                     "p2p_transfers_per_day": 5,
-                    "p2p_max_file_mb": 500,
+                    "p2p_max_file_mb": 200,
+                    "p2p_max_concurrent": 1,
                     "video_downloads_per_day": 3,
                     "video_max_height": 720,
                     "video_max_concurrent": 1,
                     "browser_unlimited": True,
+                    "live_traffic_enabled": False,
+                    "daily_traffic_route_quota": 8,
                 }
                 offers_by_plan = {o["plan"]: o for o in cfg["offers"]}
                 assert set(offers_by_plan.keys()) == {
-                    "starter_monthly", "plus_monthly", "business_monthly", "enterprise_annual", "lifetime"
+                    "starter_monthly", "plus_monthly", "business_monthly", "enterprise_annual", "fleet_monthly"
                 }
-                assert offers_by_plan["starter_monthly"]["price"] == 1000 and offers_by_plan["starter_monthly"]["max_devices"] == 2
-                assert offers_by_plan["plus_monthly"]["price"] == 2000 and offers_by_plan["plus_monthly"]["max_devices"] == 5
-                assert offers_by_plan["business_monthly"]["price"] == 10000 and offers_by_plan["business_monthly"]["max_devices"] == 90
-                assert offers_by_plan["enterprise_annual"]["price"] == 90000 and offers_by_plan["enterprise_annual"]["duration_days"] == 365 and offers_by_plan["enterprise_annual"]["max_devices"] == 300
-                assert offers_by_plan["lifetime"]["price"] == 180000 and offers_by_plan["lifetime"]["duration_days"] is None and offers_by_plan["lifetime"]["max_devices"] == 300
+                assert offers_by_plan["starter_monthly"]["price"] == 1000 and offers_by_plan["starter_monthly"]["max_devices"] == 1
+                assert offers_by_plan["plus_monthly"]["price"] == 2000 and offers_by_plan["plus_monthly"]["max_devices"] == 2
+                assert offers_by_plan["business_monthly"]["price"] == 10000 and offers_by_plan["business_monthly"]["max_devices"] == 15
+                assert offers_by_plan["enterprise_annual"]["price"] == 90000 and offers_by_plan["enterprise_annual"]["duration_days"] == 365 and offers_by_plan["enterprise_annual"]["max_devices"] == 15
+                assert offers_by_plan["fleet_monthly"]["price"] == 1500 and offers_by_plan["fleet_monthly"]["duration_days"] == 30 and offers_by_plan["fleet_monthly"]["max_devices"] == 1
 
             async with http_sess.get(f"{base_http}/admin") as r:
                 assert r.status == 200
                 html = await r.text()
                 assert "sessionStorage" in html and "localStorage" not in html and "NetDrop Admin" in html
                 assert "PLAN_DEFAULT_DEVICES" in html and "starter_monthly" in html and "enterprise_annual" in html
-                assert "1 000 FCFA" in html and "90 000 FCFA" in html and "180 000 FCFA" in html and "+365 j" in html
+                assert "1 000 FCFA" in html and "90 000 FCFA" in html and "+365 j" in html
             print("  OK -> /healthz, /api/license/config (5 offres FCFA, trial_days=7, free_limits, payment_methods) et /admin OK")
 
             # [3] Non-régression WebSocket P2P complète
@@ -373,11 +378,12 @@ async def test_full_suite() -> None:
             # [12] Nouvelles offres (starter/plus/business/enterprise_annual/lifetime) + legacy monthly
             print("[12/12] Création & règles pour les 5 nouvelles offres + legacy 'monthly'...")
             expected_plans = [
-                ("starter_monthly", 30, 2, "Essentiel", "30 jours"),
-                ("plus_monthly", 30, 5, "Plus", "30 jours"),
-                ("business_monthly", 30, 90, "Business", "30 jours"),
-                ("enterprise_annual", 365, 300, "Entreprise Annuel", "365 jours"),
-                ("lifetime", None, 300, "À vie", "À vie"),
+                ("starter_monthly", 30, 1, "Essentiel", "30 jours"),
+                ("plus_monthly", 30, 2, "Plus", "30 jours"),
+                ("business_monthly", 30, 15, "Bureau / Cyber", "30 jours"),
+                ("enterprise_annual", 365, 15, "Entreprise Annuel", "365 jours"),
+                ("fleet_monthly", 30, 1, "Flotte", "30 jours"),
+                ("lifetime", None, 15, "À vie", "À vie"),
                 ("monthly", 30, 2, "Mensuel (legacy)", "30 jours"),
             ]
             for plan_id, exp_days, exp_max_dev, exp_label, exp_dur_txt in expected_plans:

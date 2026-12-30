@@ -317,7 +317,7 @@ async def test_tomtom_proxy_cache_and_security() -> None:
                 assert fake_secret not in err_txt, "FUITE DE CLÉ DANS ERREUR 502 !"
             mock_http.force_route_500_leak = False
 
-            # Incidents Orbis + fallback v5 sur 404 + cache
+            # Incidents TomTom v5 directs (Section J) + cache
             mock_http.force_incidents_404 = True
             async with sess.get(f"{base}/api/traffic/incidents?bbox=9.35,0.34,9.55,0.56", headers=pro_hdr) as r:
                 assert r.status == 200
@@ -327,7 +327,7 @@ async def test_tomtom_proxy_cache_and_security() -> None:
                 assert inc_data["incidents"][0]["type"] == "accident"
                 assert inc_data["incidents"][0]["delay_s"] == 320
             inc_calls_1 = sum(1 for u, _ in mock_http.calls if "incident" in u)
-            assert inc_calls_1 == 2  # Orbis 404 -> fallback v5
+            assert inc_calls_1 == 1  # Appel direct TomTom v5 (Section J)
             async with sess.get(f"{base}/api/traffic/incidents?bbox=9.35,0.34,9.55,0.56", headers=pro_hdr) as r:
                 assert r.status == 200
                 assert (await r.json())["cached"] is True

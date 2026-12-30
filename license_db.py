@@ -70,10 +70,10 @@ PLAN_DEFAULT_MAX_DEVICES: dict[str, int] = {
 }
 
 PLAN_TRAFFIC_POLICY: dict[str, dict[str, Any]] = {
-    "free": {"live_traffic_enabled": False, "daily_traffic_route_quota": 0},
+    "free": {"live_traffic_enabled": False, "daily_traffic_route_quota": 8},
     "starter_monthly": {"live_traffic_enabled": False, "daily_traffic_route_quota": 2},
     "starter_annual": {"live_traffic_enabled": False, "daily_traffic_route_quota": 2},
-    "trial": {"live_traffic_enabled": True, "daily_traffic_route_quota": 30},
+    "trial": {"live_traffic_enabled": True, "daily_traffic_route_quota": 8},
     "plus_monthly": {"live_traffic_enabled": True, "daily_traffic_route_quota": 30},
     "plus_annual": {"live_traffic_enabled": True, "daily_traffic_route_quota": 30},
     "business_monthly": {"live_traffic_enabled": False, "daily_traffic_route_quota": 0},
@@ -147,12 +147,23 @@ CREATE TABLE IF NOT EXISTS payment_events (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS device_trials (
+    id BIGSERIAL PRIMARY KEY,
+    device_fingerprint_hash TEXT NOT NULL UNIQUE,
+    trial_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    trial_expires_at TIMESTAMPTZ NOT NULL,
+    platform TEXT NOT NULL DEFAULT 'unknown',
+    first_seen_ip_hash TEXT NOT NULL DEFAULT '',
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE INDEX IF NOT EXISTS idx_licenses_status ON licenses(status);
 CREATE INDEX IF NOT EXISTS idx_licenses_last4 ON licenses(code_last4);
 CREATE INDEX IF NOT EXISTS idx_licenses_payment_ref ON licenses(payment_ref);
 CREATE INDEX IF NOT EXISTS idx_license_devices_license ON license_devices(license_id);
 CREATE INDEX IF NOT EXISTS idx_license_device_swaps_lic_date ON license_device_swaps(license_id, swapped_at);
 CREATE INDEX IF NOT EXISTS idx_payment_events_provider ON payment_events(provider);
+CREATE INDEX IF NOT EXISTS idx_device_trials_expires ON device_trials (trial_expires_at);
 """
 
 
@@ -710,6 +721,107 @@ class PostgresLicenseStore:
     async def link_payment_event_license(self, event_id: int, license_id: Optional[int], status: str) -> None:
         await asyncio.to_thread(self._link_payment_event_sync, event_id, license_id, status)
 
+    def _get_or_create_device_trial_sync(
+        self,
+        device_fingerprint_hash: str,
+        platform: str = "unknown",
+        first_seen_ip_hash: str = "",
+        trial_days: int = 7,
+        now: Optional[dt.datetime] = None,
+    ) -> dict[str, Any]:
+        ref_now = (now or _utcnow()).astimezone(dt.timezone.utc)
+        expires_at = ref_now + dt.timedelta(days=max(1, int(trial_days)))
+        plat = str(platform or "unknown").strip().lower()
+        if plat not in {"windows", "android", "macos", "unknown"}:
+            plat = "unknown"
+        with self._connect() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO device_trials (
+                            device_fingerprint_hash, trial_started_at, trial_expires_at,
+                            platform, first_seen_ip_hash, last_seen_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (device_fingerprint_hash) DO UPDATE
+                        SET last_seen_at = EXCLUDED.last_seen_at
+                        RETURNING id, device_fingerprint_hash, trial_started_at, trial_expires_at,
+                                  platform, first_seen_ip_hash, last_seen_at
+                        """,
+                        (
+                            str(device_fingerprint_hash).strip().lower(),
+                            ref_now,
+                            expires_at,
+                            plat,
+                            str(first_seen_ip_hash or ""),
+                            ref_now,
+                        ),
+                    )
+                    row = cur.fetchone()
+                    return {
+                        "id": int(row["id"]),
+                        "device_fingerprint_hash": str(row["device_fingerprint_hash"]),
+                        "trial_started_at": _iso(row["trial_started_at"]),
+                        "trial_expires_at": _iso(row["trial_expires_at"]),
+                        "platform": str(row["platform"] or "unknown"),
+                        "first_seen_ip_hash": str(row["first_seen_ip_hash"] or ""),
+                        "last_seen_at": _iso(row["last_seen_at"]),
+                    }
+
+    async def get_or_create_device_trial(
+        self,
+        device_fingerprint_hash: str,
+        platform: str = "unknown",
+        first_seen_ip_hash: str = "",
+        trial_days: int = 7,
+        now: Optional[dt.datetime] = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self._get_or_create_device_trial_sync,
+            device_fingerprint_hash,
+            platform,
+            first_seen_ip_hash,
+            trial_days,
+            now,
+        )
+
+    def _get_active_license_for_device_sync(
+        self, device_id: str, now: Optional[dt.datetime] = None
+    ) -> Optional[dict[str, Any]]:
+        clean_id = str(device_id or "").strip()
+        if not clean_id:
+            return None
+        ref_now = (now or _utcnow()).astimezone(dt.timezone.utc)
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT l.*
+                    FROM licenses l
+                    JOIN license_devices d ON d.license_id = l.id
+                    WHERE d.device_id = %s
+                      AND l.status = 'active'
+                      AND (l.expires_at IS NULL OR l.expires_at > %s)
+                    ORDER BY l.expires_at DESC NULLS FIRST
+                    LIMIT 1
+                    """,
+                    (clean_id, ref_now),
+                )
+                lic = cur.fetchone()
+                if not lic:
+                    return None
+                cur.execute(
+                    "SELECT * FROM license_devices WHERE license_id = %s ORDER BY first_seen ASC",
+                    (lic["id"],),
+                )
+                return serialize_license(lic, cur.fetchall() or [])
+
+    async def get_active_license_for_device(
+        self, device_id: str, now: Optional[dt.datetime] = None
+    ) -> Optional[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_active_license_for_device_sync, device_id, now)
+
 
 class InMemoryLicenseStore:
     """Store en mémoire UNIQUEMENT pour les tests automatisés sans serveur Postgres local."""
@@ -719,11 +831,13 @@ class InMemoryLicenseStore:
         self._lic_seq = 0
         self._dev_seq = 0
         self._evt_seq = 0
+        self._trial_seq = 0
         self._licenses: dict[int, dict[str, Any]] = {}
         self._hash_index: dict[str, int] = {}
         self._devices: dict[int, list[dict[str, Any]]] = {}
         self._swaps: dict[int, list[dt.datetime]] = {}
         self._events: dict[str, dict[str, Any]] = {}
+        self._device_trials: dict[str, dict[str, Any]] = {}
 
     async def init_schema(self) -> None:
         return None
@@ -981,3 +1095,74 @@ class InMemoryLicenseStore:
     def force_expires_at(self, license_id: int, when: Optional[dt.datetime]) -> None:
         with self._lock:
             self._licenses[int(license_id)]["expires_at"] = when
+
+    async def get_or_create_device_trial(
+        self,
+        device_fingerprint_hash: str,
+        platform: str = "unknown",
+        first_seen_ip_hash: str = "",
+        trial_days: int = 7,
+        now: Optional[dt.datetime] = None,
+    ) -> dict[str, Any]:
+        fp = str(device_fingerprint_hash).strip().lower()
+        ref_now = (now or _utcnow()).astimezone(dt.timezone.utc)
+        plat = str(platform or "unknown").strip().lower()
+        if plat not in {"windows", "android", "macos", "unknown"}:
+            plat = "unknown"
+        with self._lock:
+            existing = self._device_trials.get(fp)
+            if existing is not None:
+                existing["last_seen_at"] = ref_now
+                return {
+                    "id": int(existing["id"]),
+                    "device_fingerprint_hash": existing["device_fingerprint_hash"],
+                    "trial_started_at": _iso(existing["trial_started_at"]),
+                    "trial_expires_at": _iso(existing["trial_expires_at"]),
+                    "platform": existing["platform"],
+                    "first_seen_ip_hash": existing["first_seen_ip_hash"],
+                    "last_seen_at": _iso(existing["last_seen_at"]),
+                }
+            self._trial_seq += 1
+            expires_at = ref_now + dt.timedelta(days=max(1, int(trial_days)))
+            row = {
+                "id": self._trial_seq,
+                "device_fingerprint_hash": fp,
+                "trial_started_at": ref_now,
+                "trial_expires_at": expires_at,
+                "platform": plat,
+                "first_seen_ip_hash": str(first_seen_ip_hash or ""),
+                "last_seen_at": ref_now,
+            }
+            self._device_trials[fp] = row
+            return {
+                "id": int(row["id"]),
+                "device_fingerprint_hash": row["device_fingerprint_hash"],
+                "trial_started_at": _iso(row["trial_started_at"]),
+                "trial_expires_at": _iso(row["trial_expires_at"]),
+                "platform": row["platform"],
+                "first_seen_ip_hash": row["first_seen_ip_hash"],
+                "last_seen_at": _iso(row["last_seen_at"]),
+            }
+
+    async def get_active_license_for_device(
+        self, device_id: str, now: Optional[dt.datetime] = None
+    ) -> Optional[dict[str, Any]]:
+        clean_id = str(device_id or "").strip()
+        if not clean_id:
+            return None
+        ref_now = (now or _utcnow()).astimezone(dt.timezone.utc)
+        with self._lock:
+            matches: list[dict[str, Any]] = []
+            for lid, devs in self._devices.items():
+                if not any(d.get("device_id") == clean_id for d in devs):
+                    continue
+                lic = self._licenses.get(lid)
+                if not lic or lic.get("status") != "active":
+                    continue
+                if _is_expired(lic.get("expires_at"), ref_now):
+                    continue
+                matches.append(serialize_license(lic, list(devs)))
+            if not matches:
+                return None
+            matches.sort(key=lambda x: (x.get("expires_at") is None, x.get("expires_at") or ""), reverse=True)
+            return matches[0]

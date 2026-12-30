@@ -274,7 +274,10 @@ def build_drop_html(session_id: str = "") -> str:
   .track { height: 7px; background: #0B1220; border-radius: 999px; overflow: hidden; }
   .fill { height: 100%; background: var(--accent); width: 0%; transition: width 0.15s linear; }
   .fill.done { background: var(--green); }
+  .fill.paused { background: var(--orange); }
   .fill.err { background: var(--red); }
+  .tx-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .btn-sm.warn { border-color: rgba(245,158,11,0.5); color: #FCD34D; background: rgba(245,158,11,0.14); }
   .preview-img, .preview-vid { max-width: 100%; max-height: 200px; border-radius: 8px; background: #000; }
   .empty { font-size: 12.5px; color: var(--muted); text-align: center; padding: 8px 0; }
   .banner-warn {
@@ -531,21 +534,34 @@ def build_drop_html(session_id: str = "") -> str:
       el.className = "tx-item";
       el.innerHTML =
         '<div class="tx-top"><div class="tx-name"></div>' +
-        '<button type="button" class="btn-sm danger">Annuler</button></div>' +
+        '<div class="tx-actions">' +
+        '<button type="button" class="btn-sm warn btn-pause hidden">⏸ Pause</button>' +
+        '<button type="button" class="btn-sm danger btn-cancel">Annuler</button>' +
+        '</div></div>' +
         '<div class="track"><div class="fill"></div></div>' +
         '<div class="tx-meta"></div><div class="tx-extra"></div>';
       txList.insertBefore(el, txList.firstChild);
       item = {
         el: el,
         nameEl: el.querySelector(".tx-name"),
-        btn: el.querySelector("button"),
+        btnPause: el.querySelector(".btn-pause"),
+        btn: el.querySelector(".btn-cancel"),
         fill: el.querySelector(".fill"),
         meta: el.querySelector(".tx-meta"),
-        extra: el.querySelector(".tx-extra")
+        extra: el.querySelector(".tx-extra"),
+        paused: false
       };
+      item.btnPause.addEventListener("click", function () {
+        if (item.btnPause.disabled) return;
+        item.btnPause.disabled = true;
+        setTimeout(function () { item.btnPause.disabled = false; }, 450);
+        if (item.paused) resumeTransfer(tid);
+        else pauseTransfer(tid);
+      });
       item.btn.addEventListener("click", function () {
         if (item.btn.disabled) return;
         item.btn.disabled = true;
+        item.btnPause.classList.add("hidden");
         item.btn.textContent = "Annulation…";
         item.meta.textContent = "Annulation…";
         cancelTransfer(tid);
@@ -561,11 +577,27 @@ def build_drop_html(session_id: str = "") -> str:
     if (!item) return;
     item.fill.style.width = Math.max(0, Math.min(100, pct)).toFixed(1) + "%";
     item.meta.textContent = metaTxt;
-    if (state === "done") {
+    if (state === "active") {
+      item.paused = false;
+      item.fill.className = "fill";
+      item.btnPause.className = "btn-sm warn btn-pause";
+      item.btnPause.textContent = "⏸ Pause";
+      item.btn.classList.remove("hidden");
+    } else if (state === "paused") {
+      item.paused = true;
+      item.fill.className = "fill paused";
+      item.btnPause.className = "btn-sm primary btn-pause";
+      item.btnPause.textContent = "▶ Reprendre";
+      item.btn.classList.remove("hidden");
+    } else if (state === "done") {
+      item.paused = false;
       item.fill.className = "fill done";
+      item.btnPause.classList.add("hidden");
       item.btn.classList.add("hidden");
     } else if (state === "err" || state === "cancelled") {
+      item.paused = false;
       item.fill.className = "fill err";
+      item.btnPause.classList.add("hidden");
       item.btn.classList.add("hidden");
     }
   }
@@ -636,6 +668,14 @@ def build_drop_html(session_id: str = "") -> str:
         cleanupTransfer(msg.transfer_id, "Annulé par l'autre appareil.");
         return;
       }
+      if (msg.type === "transfer_pause") {
+        handleRemotePause(msg.transfer_id);
+        return;
+      }
+      if (msg.type === "transfer_resume") {
+        handleRemoteResume(msg.transfer_id, msg);
+        return;
+      }
       if (msg.type === "error" && msg.transfer_id) {
         cleanupTransfer(msg.transfer_id, msg.message || "Erreur de connexion.");
       }
@@ -675,6 +715,8 @@ def build_drop_html(session_id: str = "") -> str:
     var tx = outgoing.get(tid);
     if (tx) {
       tx.cancelled = true;
+      tx.paused = false;
+      if (tx.resumeResolver) { var rr = tx.resumeResolver; tx.resumeResolver = null; rr(); }
       outgoing.delete(tid);
       try { if (tx.channel) tx.channel.close(); } catch (_e) {}
       try { if (tx.pc) tx.pc.close(); } catch (_e) {}
@@ -683,11 +725,86 @@ def build_drop_html(session_id: str = "") -> str:
     var rx = incoming.get(tid);
     if (rx) {
       rx.cancelled = true;
+      rx.paused = false;
       rx.parts = [];
       incoming.delete(tid);
       try { if (rx.channel) rx.channel.close(); } catch (_e) {}
       try { if (rx.pc) rx.pc.close(); } catch (_e) {}
       if (reason) updateTxCard(tid, 0, reason, "cancelled");
+    }
+  }
+  function pauseTransfer(tid, fromRemote) {
+    var byRemote = !!fromRemote;
+    var tx = outgoing.get(tid);
+    if (tx && !tx.cancelled && !tx.done && !tx.paused) {
+      tx.paused = true;
+      if (!byRemote) {
+        if (tx.channel && tx.channel.readyState === "open") {
+          try { tx.channel.send(JSON.stringify({ type: "transfer_pause", transfer_id: tid })); } catch (_e) {}
+        }
+        sendSig({ type: "transfer_pause", to: tx.peerId, transfer_id: tid });
+      } else if (tx.channel && tx.channel.readyState === "open") {
+        try { tx.channel.send(JSON.stringify({ type: "transfer_pause_ack", transfer_id: tid })); } catch (_e) {}
+      }
+      var txPct = tx.totalBytes > 0 ? (tx.offset * 100 / tx.totalBytes) : 0;
+      updateTxCard(tid, txPct, (byRemote ? "Mis en pause par l'autre appareil" : "En pause") + " (" + txPct.toFixed(0) + "%) • 0 Ko/s", "paused");
+      return;
+    }
+    var rx = incoming.get(tid);
+    if (rx && !rx.cancelled && !rx.paused) {
+      rx.paused = true;
+      rx.pauseAckReceived = byRemote;
+      if (!byRemote) {
+        if (rx.channel && rx.channel.readyState === "open") {
+          try { rx.channel.send(JSON.stringify({ type: "transfer_pause", transfer_id: tid })); } catch (_e) {}
+        }
+        sendSig({ type: "transfer_pause", to: rx.peerId, transfer_id: tid });
+      }
+      var rxPct = rx.totalBytes > 0 ? (rx.received * 100 / rx.totalBytes) : 0;
+      updateTxCard(tid, rxPct, (byRemote ? "Mis en pause par l'autre appareil" : "En pause") + " (" + rxPct.toFixed(0) + "%) • 0 Ko/s", "paused");
+    }
+  }
+  function resumeTransfer(tid) {
+    var tx = outgoing.get(tid);
+    if (tx && !tx.cancelled && !tx.done && tx.paused) {
+      if (tx.channel && tx.channel.readyState === "open") {
+        try { tx.channel.send(JSON.stringify({ type: "transfer_resume", transfer_id: tid, request_offset: true })); } catch (_e) {}
+      }
+      sendSig({ type: "transfer_resume", to: tx.peerId, transfer_id: tid, request_offset: true });
+      return;
+    }
+    var rx = incoming.get(tid);
+    if (rx && !rx.cancelled) {
+      rx.paused = false;
+      rx.awaitingResumeAck = !rx.pauseAckReceived;
+      rx.pauseAckReceived = false;
+      var msgObj = { type: "transfer_resume", transfer_id: tid, file_index: 0, bytes_received: rx.received, payload: { file_index: 0, bytes_received: rx.received } };
+      if (rx.channel && rx.channel.readyState === "open") {
+        try { rx.channel.send(JSON.stringify(msgObj)); } catch (_e) {}
+      }
+      sendSig({ type: "transfer_resume", to: rx.peerId, transfer_id: tid, file_index: 0, bytes_received: rx.received, payload: { file_index: 0, bytes_received: rx.received } });
+      var rxPct = rx.totalBytes > 0 ? (rx.received * 100 / rx.totalBytes) : 0;
+      updateTxCard(tid, rxPct, rxPct.toFixed(0) + "% • " + fmtBytes(rx.received) + " / " + fmtBytes(rx.totalBytes), "active");
+    }
+  }
+  function handleRemotePause(tid) {
+    pauseTransfer(tid, true);
+  }
+  function handleRemoteResume(tid, msg) {
+    var payload = (msg && msg.payload && typeof msg.payload === "object") ? msg.payload : {};
+    var rawBytes = (msg && msg.bytes_received != null) ? msg.bytes_received : payload.bytes_received;
+    var tx = outgoing.get(tid);
+    if (tx && !tx.cancelled && !tx.done) {
+      if (rawBytes != null && isFinite(Number(rawBytes))) {
+        tx.pendingResumeOffset = Math.max(0, Math.floor(Number(rawBytes)));
+      }
+      tx.paused = false;
+      if (tx.resumeResolver) { var rr = tx.resumeResolver; tx.resumeResolver = null; rr(); }
+      return;
+    }
+    var rx = incoming.get(tid);
+    if (rx && !rx.cancelled) {
+      resumeTransfer(tid);
     }
   }
   function cancelTransfer(tid) {
@@ -716,7 +833,10 @@ def build_drop_html(session_id: str = "") -> str:
 
     var tx = {
       tid: tid, peerId: activeTarget.id, pc: pc, channel: channel,
-      cancelled: false, done: false, sdpSent: false, pendingIce: [], waiters: {}, queue: []
+      cancelled: false, paused: false, done: false, sdpSent: false,
+      totalBytes: file.size, offset: 0, hashedBytes: 0,
+      resumeResolver: null, pendingResumeOffset: null,
+      pendingIce: [], waiters: {}, queue: []
     };
     outgoing.set(tid, tx);
 
@@ -733,6 +853,18 @@ def build_drop_html(session_id: str = "") -> str:
       if (typeof ev.data !== "string") return;
       try {
         var m = JSON.parse(ev.data);
+        if (m.type === "cancel" || m.type === "transfer_cancel") {
+          cleanupTransfer(tid, "Annulé par l'autre appareil.");
+          return;
+        }
+        if (m.type === "transfer_pause") {
+          handleRemotePause(tid);
+          return;
+        }
+        if (m.type === "transfer_resume") {
+          handleRemoteResume(tid, m);
+          return;
+        }
         if (tx.waiters[m.type]) tx.waiters[m.type](m);
         else tx.queue.push(m);
       } catch (_e) {}
@@ -796,9 +928,15 @@ def build_drop_html(session_id: str = "") -> str:
         var hasher = new Sha256();
         var chunk = CHUNK_SIZE;
         var offset = Math.max(0, Math.min(file.size, Number(readyMsg.resume_offset || 0)));
+        tx.offset = offset;
+        tx.hashedBytes = offset;
         var startedAt = Date.now();
+        function waitPaused() {
+          if (!tx.paused || tx.cancelled) return Promise.resolve();
+          return new Promise(function (resolve) { tx.resumeResolver = resolve; });
+        }
         function waitDrain() {
-          if (channel.bufferedAmount < HIGH_WATER) return Promise.resolve();
+          if (channel.bufferedAmount < HIGH_WATER || tx.paused || tx.cancelled) return Promise.resolve();
           return new Promise(function (resolve) {
             var done = false;
             var tm = setTimeout(finish, 4000);
@@ -821,18 +959,42 @@ def build_drop_html(session_id: str = "") -> str:
           }
           return step();
         }
+        function onResumed() {
+          if (tx.cancelled) return Promise.resolve(false);
+          var targetOff = (tx.pendingResumeOffset != null) ? tx.pendingResumeOffset : offset;
+          tx.pendingResumeOffset = null;
+          targetOff = Math.max(0, Math.min(file.size, Math.floor(targetOff)));
+          var prep = Promise.resolve();
+          if (targetOff !== tx.hashedBytes) {
+            hasher = new Sha256();
+            prep = hashPrefix(targetOff).then(function () { tx.hashedBytes = targetOff; });
+          }
+          return prep.then(function () {
+            offset = targetOff;
+            tx.offset = offset;
+            startedAt = Date.now();
+            if (channel.readyState === "open") {
+              try { channel.send(JSON.stringify({ type: "file_resume_ack", transfer_id: tid, index: 0, offset: offset })); } catch (_e) {}
+            }
+            var pct = file.size > 0 ? (offset * 100 / file.size) : 0;
+            updateTxCard(tid, pct, pct.toFixed(0) + "% • " + fmtBytes(offset) + " / " + fmtBytes(file.size), "active");
+            return pump();
+          });
+        }
         function pump() {
           if (tx.cancelled) return Promise.resolve(false);
+          if (tx.paused) return waitPaused().then(onResumed);
           if (offset >= file.size) return Promise.resolve(true);
           var end = Math.min(offset + READ_BLOCK, file.size);
           return readSlice(file.slice(offset, end)).then(function (ab) {
             if (tx.cancelled) return false;
+            if (tx.paused) return waitPaused().then(onResumed);
             var u8 = new Uint8Array(ab);
-            hasher.update(u8);
             var pos = 0;
             function sendSub() {
               while (pos < u8.byteLength) {
                 if (tx.cancelled) return Promise.resolve(false);
+                if (tx.paused) return waitPaused().then(onResumed);
                 if (channel.bufferedAmount >= HIGH_WATER) return waitDrain().then(sendSub);
                 var sub = u8.subarray(pos, Math.min(pos + chunk, u8.byteLength));
                 try {
@@ -841,8 +1003,11 @@ def build_drop_html(session_id: str = "") -> str:
                   if (chunk > SAFE_CHUNK) { chunk = SAFE_CHUNK; continue; }
                   throw _err;
                 }
+                hasher.update(sub);
                 pos += sub.byteLength;
                 offset += sub.byteLength;
+                tx.offset = offset;
+                tx.hashedBytes = offset;
                 var sec = Math.max(0.05, (Date.now() - startedAt) / 1000);
                 var pct = file.size > 0 ? (offset * 100 / file.size) : 100;
                 updateTxCard(tid, pct, pct.toFixed(0) + "% • " + fmtBytes(offset) + " / " + fmtBytes(file.size) + " • " + ((offset / 1048576) / sec).toFixed(2) + " Mo/s", "active");
@@ -890,6 +1055,7 @@ def build_drop_html(session_id: str = "") -> str:
     var pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     var rx = {
       tid: tid, peerId: senderId, pc: pc, channel: null, cancelled: false,
+      paused: false, pauseAckReceived: false, awaitingResumeAck: false,
       pendingIce: [], manifest: null, hasher: null, parts: [], received: 0, fileName: "fichier", startedAt: Date.now()
     };
     incoming.set(tid, rx);
@@ -926,6 +1092,22 @@ def build_drop_html(session_id: str = "") -> str:
       try { m = JSON.parse(data); } catch (_e) { return; }
       if (m.type === "cancel" || m.type === "transfer_cancel") {
         cleanupTransfer(rx.tid, "Annulé par l'autre appareil.");
+        return;
+      }
+      if (m.type === "transfer_pause") {
+        handleRemotePause(rx.tid);
+        return;
+      }
+      if (m.type === "transfer_pause_ack") {
+        rx.pauseAckReceived = true;
+        return;
+      }
+      if (m.type === "transfer_resume") {
+        handleRemoteResume(rx.tid, m);
+        return;
+      }
+      if (m.type === "file_resume_ack") {
+        rx.awaitingResumeAck = false;
         return;
       }
       if (m.type === "transfer_init") {
@@ -978,6 +1160,7 @@ def build_drop_html(session_id: str = "") -> str:
       }
       return;
     }
+    if (rx.paused || rx.awaitingResumeAck) return;
     var u8 = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer || data, data.byteOffset || 0, data.byteLength);
     if (rx.hasher) rx.hasher.update(u8);
     rx.parts.push(new Uint8Array(u8));
