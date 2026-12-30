@@ -543,7 +543,13 @@ def build_drop_html(session_id: str = "") -> str:
         meta: el.querySelector(".tx-meta"),
         extra: el.querySelector(".tx-extra")
       };
-      item.btn.addEventListener("click", function () { cancelTransfer(tid); });
+      item.btn.addEventListener("click", function () {
+        if (item.btn.disabled) return;
+        item.btn.disabled = true;
+        item.btn.textContent = "Annulation…";
+        item.meta.textContent = "Annulation…";
+        cancelTransfer(tid);
+      });
       txCards.set(tid, item);
     }
     item.nameEl.textContent = (direction === "send" ? "Envoi : " : "Réception : ") + name;
@@ -626,7 +632,7 @@ def build_drop_html(session_id: str = "") -> str:
         earlyIce.get(tid).push(payload);
         return;
       }
-      if (msg.type === "cancel") {
+      if (msg.type === "cancel" || msg.type === "transfer_cancel") {
         cleanupTransfer(msg.transfer_id, "Annulé par l'autre appareil.");
         return;
       }
@@ -686,10 +692,14 @@ def build_drop_html(session_id: str = "") -> str:
   }
   function cancelTransfer(tid) {
     var rec = outgoing.get(tid) || incoming.get(tid);
-    if (rec && rec.peerId) {
-      sendSig({ type: "cancel", to: rec.peerId, transfer_id: tid });
+    if (!rec || rec.cancelled) return;
+    if (rec.channel && rec.channel.readyState === "open") {
+      try { rec.channel.send(JSON.stringify({ type: "transfer_cancel", transfer_id: tid })); } catch (_e) {}
     }
-    cleanupTransfer(tid, "Transfert annulé.");
+    if (rec.peerId) {
+      sendSig({ type: "transfer_cancel", to: rec.peerId, transfer_id: tid });
+    }
+    cleanupTransfer(tid, "Transfert annulé");
   }
 
   function sendFile(file) {
@@ -914,6 +924,10 @@ def build_drop_html(session_id: str = "") -> str:
     if (typeof data === "string") {
       var m;
       try { m = JSON.parse(data); } catch (_e) { return; }
+      if (m.type === "cancel" || m.type === "transfer_cancel") {
+        cleanupTransfer(rx.tid, "Annulé par l'autre appareil.");
+        return;
+      }
       if (m.type === "transfer_init") {
         rx.manifest = m.manifest || {};
         rx.fileName = (rx.manifest.files && rx.manifest.files[0] && rx.manifest.files[0].rel_path) || rx.manifest.root_name || "fichier";
